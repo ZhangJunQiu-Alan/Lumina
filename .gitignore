@@ -155,11 +155,7 @@ content/ielts-reading/extracted/
 .yarn/install-state.gz
 .pnp.*
 
-# Android local/build output
-/android/.gradle/
-/android/local.properties
-/android/**/build/
-/android/.idea/
+# Android signing material
 *.jks
 *.keystore
 

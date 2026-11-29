@@ -6,9 +6,7 @@ Lumina 是一款面向中文英语学习者的词汇记忆与雅思真题训练�
 
 ## Android 客户端
 
-当前发布的 Android App 位于 [`mobile/`](./mobile/README.md)：使用 Capacitor 打包现有网站，`npm run android:build` 生成签名 APK。
-
-另有一个原生 Android 客户端位于 [`android/`](./android/README.md)，使用 Kotlin、Jetpack Compose 和现有 Supabase 账号体系。目前已完成账号、原生首页和词库模块：每日指标、7 天学习轨迹、官方词库进度、学习组列表与单词记忆详情均使用真实服务端数据。后续模块会按学习、复习和 IELTS 的顺序逐步迁移。
+Android App 位于 [`mobile/`](./mobile/README.md)：使用 Capacitor 打包现有网站，`npm run android:build` 生成签名 APK。
 
 ## 产品定位
 
@@ -205,13 +203,12 @@ Lumina 的复习不是简单的正确率统计，而是基于记忆状态推进�
 | `shared/` | 前后端共用代码：`api/` Hono 路由与校验，`server/` 领域逻辑 |
 | `server/` | 本地 Node API 入口（Hono） |
 | `supabase/` | 数据库 schema 与 Edge Function（生产 API） |
-| `mobile/` | Capacitor Android App（当前发布版本） |
-| `android/` | 原生 Kotlin / Jetpack Compose Android 客户端 |
+| `mobile/` | Capacitor Android App |
 | `e2e/` | Playwright 端到端测试与 mock 数据 |
-| `scripts/` | 数据导入、回填、种子与规则测试脚本 |
+| `scripts/` | 工具脚本：`tests/` 规则与契约测试，`db/` 种子 / 回填 / 迁移，`vocab/` 词表生成，`ielts/` 雅思题库导入，`android/` APK 构建，`ci/` 发布检查 |
 | `content/` | 雅思题库导入源说明 |
 | `public/` | 静态资源 |
-| `docs/` | 文档：`product/` 产品与体验设计，`qa/` 问题记录与截图证据，`archive/` 早期开发记录，以及路线图与评审 |
+| `docs/` | 文档：`product/` 产品与体验设计，`qa/` 问题记录与截图证据，`reports/` 按日期归档的评审与改版记录，以及路线图 |
 
 ### 关键文件
 
@@ -356,10 +353,10 @@ npm install
 - 方式 2：使用项目脚本，需配置 `SUPABASE_DB_PASSWORD`。
 
 ```bash
-node scripts/run-migration.mjs
+node scripts/db/run-migration.mjs
 ```
 
-`scripts/run-migration.mjs` 会读取 `supabase/schema.sql` 并连接脚本内配置的 Supabase Postgres host。换项目或换 Supabase 实例时，需要先检查脚本里的数据库 host。
+`scripts/db/run-migration.mjs` 会读取 `supabase/schema.sql` 并连接脚本内配置的 Supabase Postgres host。换项目或换 Supabase 实例时，需要先检查脚本里的数据库 host。
 
 启动后端 API：
 

@@ -139,7 +139,6 @@ Lumina 拒绝粗暴的“答对 / 答错”二元打卡逻辑，而是通过独�
 
 ### 7.1 多端覆盖
 - **Web 端**：响应式现代 Web 应用，完美适配桌面与移动浏览器；
-- **Android 原生客户端**（`android/`）：基于 Kotlin + Jetpack Compose 打造的原生体验；
 - **Capacitor 跨平台移动端**（`mobile/android/`）：开箱即用的 Android APK 打包方案。
 
 ### 7.2 工业级离线同步队列（OfflineSyncManager）

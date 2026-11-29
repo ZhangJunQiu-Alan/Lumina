@@ -235,7 +235,7 @@
 解决方案与落地：
 1. **彻底下线 Append 逻辑**：在 `officialLibraryStart.ts` 与 `officialLibrary.ts` 中废除所有追加缓存与后台预分配逻辑，确立不可变批次（严格固定 30 词或末尾余量，`OFFICIAL_BATCH_SIZE = 30`）；
 2. **落地数据清洗脚本**：创建并执行迁移脚本 `20260923030000_cleanup_70_word_groups_and_orphans.sql`，精准清除序列号 ≥ 30 的未学冗余词条，级联清理孤儿 `review_states`，将所有系统学习组的真实行数精确校准为实际词数；
-3. **自动化测试守卫**：在 `scripts/test-official-library.ts` 中增加不可变批次大小与契约断言。
+3. **自动化测试守卫**：在 `scripts/tests/test-official-library.ts` 中增加不可变批次大小与契约断言。
 
 ## ~~问题 10：Round 2 刚进入时显示 第 1 / 70 个词，但真实 session 队列只有 30~~
 

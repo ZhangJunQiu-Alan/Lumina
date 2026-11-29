@@ -45,7 +45,7 @@ npm run build                  # Vite 生产环境打包
 VITE_SUPABASE_URL=              # 前端使用 (src/lib/supabase.ts)
 VITE_SUPABASE_PUBLISHABLE_KEY=  # 前端使用
 SUPABASE_SERVICE_ROLE_KEY=      # 服务端 review 路由使用 (server/supabase.ts)
-SUPABASE_DB_PASSWORD=           # 脚本使用 (scripts/run-migration.mjs)
+SUPABASE_DB_PASSWORD=           # 脚本使用 (scripts/db/run-migration.mjs)
 GEMINI_API_KEY=                 # 仅服务端 (server/gemini.ts)，不能放入 Vite define
 ```
 
@@ -131,9 +131,11 @@ lumina-ielts/
   supabase/
     schema.sql        ← 8 张表的 schema（在 Supabase Dashboard SQL 编辑器中执行）
   scripts/
-    run-migration.mjs    ← 基于 pg 的 schema 执行器（需要直连数据库）
-    test-full-flow.mjs   ← 端到端测试：增强→保存→评估→验证
-    test-review-rules.ts ← 纯规则检查：复习转换 + 队列排序
+    tests/               ← tsx 规则与契约测试（test:core / test:ielts）
+    db/                  ← 种子、回填、迁移（run-migration.mjs 需直连数据库）
+    vocab/               ← 生成 src/data/*-vocab.ts 的词表抓取脚本
+    ielts/               ← 雅思阅读 / 听力导入与 PDF/OCR 提取
+    android/  ci/        ← APK 构建、发布前检查
     ai-learnings.md      ← 本文件
 ```
 
@@ -402,7 +404,7 @@ const nextWord = useCallback(() => {
 - 修复 Round3 显示输入框而非翻转卡 UX
 - 从 `vite.config.ts` `define` 中移除 `GEMINI_API_KEY`（否则会泄露到前端包）
 - 修复批量替换后遗留的 ProgressBar 引用
-- 新增 `scripts/test-full-flow.mjs` 用于端到端 Supabase 验证
+- 新增 `scripts/test-full-flow.mjs` 用于端到端 Supabase 验证（已于 2026-11-29 删除）
 
 ### 第 4 次会话（2026-04-14）
 - 修复 Bug #4：`saveToSupabase` 串行循环 → `Promise.all` + 错误检查

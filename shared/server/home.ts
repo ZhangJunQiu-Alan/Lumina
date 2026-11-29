@@ -644,7 +644,7 @@ export const OFFICIAL_LIBRARY_TITLES: Record<OfficialLibraryId, string> = {
 };
 
 // Hardcoded because the Edge runtime cannot load the multi-MB src/data vocab arrays.
-// Guarded against the real counts by scripts/test-enterprise-hardening-contracts.ts.
+// Guarded against the real counts by scripts/tests/test-enterprise-hardening-contracts.ts.
 export const OFFICIAL_LIBRARY_TOTALS: Record<OfficialLibraryId, number> = {
   'ielts-vocab': 3631,
   'gre-zhenkao-v7': 1351,

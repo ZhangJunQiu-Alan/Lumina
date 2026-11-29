@@ -248,7 +248,7 @@ export interface DeadLetterJob extends UnifiedSyncJob {
    - 结业组并打卡：更新 `learning_groups` 为 completed，合并更新 `daily_routine_progress`，并在 `daily_user_statistics` 中精准累加 `learned_word_count`。
 
 #### 4. 自动化验证覆盖
-- 编写专项测试套件 `scripts/test-atomic-transactions.ts`（命令：`npm run test:atomic-transactions`，已合流进入 `npm run test:core`），全面覆盖：
+- 编写专项测试套件 `scripts/tests/test-atomic-transactions.ts`（命令：`npm run test:atomic-transactions`，已合流进入 `npm run test:core`），全面覆盖：
   - Migration 文件语法与 RPC 函数定义完整性
   - `supabase/schema.sql` 核心 schema 同步
   - 服务端 `shared/server/review.ts` RPC 调用与回退机制
