@@ -1249,6 +1249,7 @@ ALTER TABLE vocabulary_items       ENABLE ROW LEVEL SECURITY;
 ALTER TABLE vocabulary_senses      ENABLE ROW LEVEL SECURITY;
 ALTER TABLE vocabulary_item_forms  ENABLE ROW LEVEL SECURITY;
 ALTER TABLE vocabulary_lookup_misses ENABLE ROW LEVEL SECURITY;
+ALTER TABLE example_audio_cache    ENABLE ROW LEVEL SECURITY;
 ALTER TABLE vocabulary_morphology_parts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE vocabulary_relations   ENABLE ROW LEVEL SECURITY;
 ALTER TABLE confused_words         ENABLE ROW LEVEL SECURITY;
@@ -1278,6 +1279,13 @@ ALTER TABLE streak_protection_events ENABLE ROW LEVEL SECURITY;
 ALTER TABLE daily_routine_progress ENABLE ROW LEVEL SECURITY;
 ALTER TABLE daily_user_statistics ENABLE ROW LEVEL SECURITY;
 ALTER TABLE user_settings          ENABLE ROW LEVEL SECURITY;
+
+-- Audio cache access belongs to the backend, never to browser database clients.
+REVOKE ALL ON TABLE public.example_audio_cache FROM PUBLIC, anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.example_audio_cache TO service_role;
+
+-- Local authentication uses the table owner through a direct database connection.
+ALTER TABLE IF EXISTS public.app_users ENABLE ROW LEVEL SECURITY;
 
 CREATE POLICY "vocabulary_items_authenticated_select" ON vocabulary_items
   FOR SELECT USING ((SELECT auth.uid()) IS NOT NULL);
