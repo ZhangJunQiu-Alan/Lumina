@@ -327,7 +327,33 @@ export function buildEmptyOfficialCompletionCounts(): OfficialLibraryCompletionC
   ) as OfficialLibraryCompletionCounts;
 }
 
+function isMissingRpcError(error: { code?: string; message?: string } | null) {
+  if (!error) return false;
+  return (
+    error.code === 'PGRST202' || error.code === '42883' || /could not find the function/i.test(error.message ?? '')
+  );
+}
+
+/** Server-side per-library counts (≤ one row per library) via official_completion_counts(). */
+async function fetchOfficialCompletionCountsFromRpc(): Promise<OfficialLibraryCompletionCounts | null> {
+  const { data, error } = await supabase.rpc('official_completion_counts');
+  if (isMissingRpcError(error)) return null;
+  if (error) throw new Error(error.message);
+
+  const counts = buildEmptyOfficialCompletionCounts();
+  for (const row of (data ?? []) as Array<{ library_id: string; completed_count: number }>) {
+    if (row.library_id in counts) {
+      counts[row.library_id as OfficialLibraryId] = Number(row.completed_count) || 0;
+    }
+  }
+  return counts;
+}
+
 export async function fetchOfficialCompletionCounts(userId: string): Promise<OfficialLibraryCompletionCounts> {
+  const rpcCounts = await fetchOfficialCompletionCountsFromRpc();
+  if (rpcCounts) return rpcCounts;
+
+  // Fallback until the migration is applied: page stabilised words and count client-side.
   const completedWordsByLibrary = Object.fromEntries(
     OFFICIAL_LIBRARY_DEFINITIONS.map((definition) => [definition.id, new Set<string>()]),
   ) as Record<OfficialLibraryId, Set<string>>;
@@ -371,11 +397,15 @@ export async function fetchOfficialCompletionCounts(userId: string): Promise<Off
   ) as OfficialLibraryCompletionCounts;
 }
 
+// The notebook renders memory tips, examples and synonyms/antonyms, so morphology parts and
+// confusables are not selected. Paged by the immutable vocabulary_item_id (a reschedule in
+// another tab cannot shift rows between pages), then sorted by due time for display.
 export async function fetchDifficultWords(userId: string) {
-  const { data, error } = await supabase
-    .from('review_states')
-    .select(
-      `
+  const rows = await fetchAllRows<{ next_review_at: string | null } & Record<string, unknown>>((from, to) =>
+    supabase
+      .from('review_states')
+      .select(
+        `
       memory_state,
       next_review_at,
       last_result,
@@ -384,9 +414,7 @@ export async function fetchDifficultWords(userId: string) {
         word,
         ipa_uk,
         primary_meaning_zh,
-        morphology_summary_zh,
         memory_tip,
-        created_at,
         audio_uk_url,
         audio_us_url,
         vocabulary_senses (
@@ -394,35 +422,28 @@ export async function fetchDifficultWords(userId: string) {
           example_sentence,
           example_translation_zh
         ),
-        vocabulary_morphology_parts (
-          part_text,
-          part_kind,
-          meaning_zh,
-          note_zh,
-          sort_order
-        ),
         vocabulary_relations (
           relation_type,
           related_word,
           meaning_zh,
           note_zh,
           sort_order
-        ),
-        confused_words (
-          confused_word,
-          difference_note_zh,
-          sort_order
         )
       )
     `,
-    )
-    .eq('user_id', userId)
-    .in('memory_state', ['fuzzy', 'slow_recall'])
-    .order('next_review_at', { ascending: true });
+      )
+      .eq('user_id', userId)
+      .in('memory_state', ['fuzzy', 'slow_recall'])
+      .order('vocabulary_item_id', { ascending: true })
+      .range(from, to),
+  );
 
-  if (error) {
-    throw new Error(error.message);
-  }
-
-  return data;
+  // Same order as before: next_review_at ascending, unscheduled rows last.
+  const dueTime = (row: { next_review_at: string | null }) =>
+    row.next_review_at ? Date.parse(row.next_review_at) : Number.POSITIVE_INFINITY;
+  return rows.sort((left, right) => {
+    const leftTime = dueTime(left);
+    const rightTime = dueTime(right);
+    return leftTime === rightTime ? 0 : leftTime < rightTime ? -1 : 1;
+  });
 }

@@ -241,6 +241,14 @@ export async function setupApiMocks(page: Page, options: SetupApiMockOptions = {
       });
     }
 
+    if (path.includes('/api/vocab/lookup-batch')) {
+      const body = (route.request().postDataJSON() ?? {}) as { words?: string[] };
+      return route.fulfill({
+        status: 200,
+        json: { data: Object.fromEntries((body.words ?? []).map((word) => [word, null])) },
+      });
+    }
+
     if (path.includes('/api/vocab/lookup')) {
       return route.fulfill({
         status: 200,

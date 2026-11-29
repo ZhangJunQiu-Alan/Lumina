@@ -740,6 +740,135 @@ export async function lookupWordForPopover(userId: string, word: string): Promis
   };
 }
 
+const LOOKUP_BATCH_IN_FILTER_CHUNK = 100;
+
+async function selectInChunks<T>(
+  values: string[],
+  label: string,
+  buildQuery: (chunk: string[]) => PromiseLike<{ data: unknown[] | null; error: { message: string } | null }>,
+): Promise<T[]> {
+  const rows: T[] = [];
+  for (let offset = 0; offset < values.length; offset += LOOKUP_BATCH_IN_FILTER_CHUNK) {
+    const { data, error } = await buildQuery(values.slice(offset, offset + LOOKUP_BATCH_IN_FILTER_CHUNK));
+    if (error) {
+      throw new Error(`${label} failed: ${error.message}`);
+    }
+    rows.push(...((data ?? []) as T[]));
+  }
+  return rows;
+}
+
+/**
+ * Batch variant of lookupWordForPopover for speculative prefetch: a fixed number of
+ * queries per call instead of ~6 per word. Misses are not recorded here because a
+ * prefetch is not a user lookup; the popover's single lookup records them on click.
+ */
+export async function lookupWordsForPopover(
+  userId: string,
+  words: string[],
+): Promise<Record<string, WordLookupResult | null>> {
+  const normalizedWords = [...new Set(words.map(sanitizeLookupWord).filter(Boolean))];
+  const results: Record<string, WordLookupResult | null> = {};
+  if (normalizedWords.length === 0) return results;
+
+  const itemByWord = new Map<string, VocabularyItemRow>();
+  const exactItems = await selectInChunks<VocabularyItemRow>(
+    normalizedWords,
+    'vocabulary_items batch word lookup',
+    (chunk) => supabaseAdmin.from('vocabulary_items').select(vocabularyItemSelect).in('word', chunk),
+  );
+  for (const item of exactItems) {
+    itemByWord.set(item.word, item);
+  }
+
+  const unresolvedWords = normalizedWords.filter((word) => !itemByWord.has(word));
+  if (unresolvedWords.length > 0) {
+    const formRows = await selectInChunks<{ form: string; vocabulary_item_id: string }>(
+      unresolvedWords,
+      'vocabulary_item_forms batch lookup',
+      (chunk) => supabaseAdmin.from('vocabulary_item_forms').select('form, vocabulary_item_id').in('form', chunk),
+    );
+    const itemIdByForm = new Map<string, string>();
+    for (const row of formRows) {
+      if (row.vocabulary_item_id && !itemIdByForm.has(row.form)) {
+        itemIdByForm.set(row.form, row.vocabulary_item_id);
+      }
+    }
+
+    const formItemIds = [...new Set(itemIdByForm.values())];
+    const formItems = await selectInChunks<VocabularyItemRow>(
+      formItemIds,
+      'vocabulary_items batch id lookup',
+      (chunk) => supabaseAdmin.from('vocabulary_items').select(vocabularyItemSelect).in('id', chunk),
+    );
+    const formItemById = new Map(formItems.map((item) => [item.id, item]));
+    for (const [form, itemId] of itemIdByForm) {
+      const item = formItemById.get(itemId);
+      if (item) itemByWord.set(form, item);
+    }
+  }
+
+  const itemIds = [...new Set([...itemByWord.values()].map((item) => item.id))];
+  const [senseRows, savedRows, reviewRows] =
+    itemIds.length === 0
+      ? [[], [], []]
+      : await Promise.all([
+          selectInChunks<VocabularySenseRow & { vocabulary_item_id: string }>(
+            itemIds,
+            'vocabulary_senses batch lookup',
+            (chunk) =>
+              supabaseAdmin
+                .from('vocabulary_senses')
+                .select('vocabulary_item_id, pos, meaning_zh')
+                .in('vocabulary_item_id', chunk),
+          ),
+          selectInChunks<{ vocabulary_item_id: string }>(itemIds, 'user_saved_words batch lookup', (chunk) =>
+            supabaseAdmin
+              .from('user_saved_words')
+              .select('vocabulary_item_id')
+              .eq('user_id', userId)
+              .in('vocabulary_item_id', chunk),
+          ),
+          selectInChunks<ReviewStateRow & { vocabulary_item_id: string }>(
+            itemIds,
+            'review_states batch lookup',
+            (chunk) =>
+              supabaseAdmin
+                .from('review_states')
+                .select('vocabulary_item_id, memory_state')
+                .eq('user_id', userId)
+                .in('vocabulary_item_id', chunk),
+          ),
+        ]);
+
+  const sensesByItemId = new Map<string, WordLookupResult['senses']>();
+  for (const sense of senseRows) {
+    if (!sense.pos || !sense.meaning_zh) continue;
+    const senses = sensesByItemId.get(sense.vocabulary_item_id) ?? [];
+    senses.push({ pos: sense.pos, meaning_zh: sense.meaning_zh });
+    sensesByItemId.set(sense.vocabulary_item_id, senses);
+  }
+  const savedItemIds = new Set(savedRows.map((row) => row.vocabulary_item_id));
+  const srsStateByItemId = new Map(reviewRows.map((row) => [row.vocabulary_item_id, row.memory_state ?? null]));
+
+  for (const word of normalizedWords) {
+    const item = itemByWord.get(word);
+    if (!item) {
+      results[word] = null;
+      continue;
+    }
+    const srsState = (srsStateByItemId.get(item.id) ?? null) as MemoryState | null;
+    results[word] = {
+      vocabulary_item: item,
+      senses: sensesByItemId.get(item.id) ?? [],
+      in_user_library: savedItemIds.has(item.id) && (!srsState || srsState === 'new'),
+      srs_state: srsState,
+    };
+  }
+
+  return results;
+}
+
 export async function reportVocabularyIssue(
   userId: string,
   input: ReportVocabularyIssueInput,

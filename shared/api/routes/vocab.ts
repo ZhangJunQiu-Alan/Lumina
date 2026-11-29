@@ -10,6 +10,7 @@ import {
   VocabLemmatizeBatchSchema,
   VocabLemmatizeSchema,
   VocabLiteEnrichSchema,
+  VocabLookupBatchSchema,
   VocabLookupSchema,
   VocabPersistSchema,
   VocabReportSchema,
@@ -25,6 +26,7 @@ import {
   lemmatizeVocabularyWord,
   lemmatizeVocabularyWords,
   lookupWordForPopover,
+  lookupWordsForPopover,
   persistFullVocabularyEntries,
   queueFullEnrichmentForWord,
   reportVocabularyIssue,
@@ -179,6 +181,24 @@ vocabRouter.post('/lookup', validateJson(VocabLookupSchema, 'Missing word'), asy
     if (e instanceof EnrichmentResponseValidationError || e instanceof EnrichmentServiceUnavailableError) {
       return c.json({ error: message }, e.statusCode as any);
     }
+    return c.json({ error: 'Internal server error', request_id: c.get('requestId') }, 500);
+  }
+});
+
+// POST /api/vocab/lookup-batch — prefetch for clickable words; misses are not recorded.
+vocabRouter.post('/lookup-batch', validateJson(VocabLookupBatchSchema, 'Missing words'), async (c) => {
+  const { words } = c.req.valid('json');
+  const userId = c.get('userId');
+
+  try {
+    const data = await lookupWordsForPopover(userId, words);
+    return c.json({ data });
+  } catch (e) {
+    logger.error('API Error: /api/vocab/lookup-batch', e, {
+      endpoint: '/api/vocab/lookup-batch',
+      user_id: userId,
+      word_count: words.length,
+    });
     return c.json({ error: 'Internal server error', request_id: c.get('requestId') }, 500);
   }
 });

@@ -16,7 +16,6 @@ import {
 } from 'lucide-react';
 import { Navigate, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
-  EnrichedWordRelation,
   LibraryGroupSummary,
   LibraryGroupWord,
   MemoryState,
@@ -27,7 +26,6 @@ import {
   ReviewResultType,
   Word,
 } from '../../types';
-import { toConfusingPairs, toWordMorphology, toWordRelations } from '../../types';
 import { ExampleSentenceList } from '../shared/ExampleSentenceList';
 import { cancelBrowserSpeech, isBrowserSpeechSupported, speakTextViaBrowser } from '../../lib/browserSpeech';
 import {
@@ -54,6 +52,7 @@ import { OfficialLibraryPanel } from './OfficialLibraryPanel';
 import { SavedWordsPanel } from './SavedWordsPanel';
 import { PersonalLearningGroups } from './PersonalLearningGroups';
 import { getLibraryGroupProgress } from '../../lib/libraryGroupProgress';
+import { mapVocabularyDetail, useVocabularyDetail } from '../../lib/vocabularyDetails';
 import {
   OFFICIAL_LIBRARY_DEFINITIONS,
   buildOfficialLibrarySummary,
@@ -93,18 +92,20 @@ interface DetailReviewStateRow {
   last_result: ReviewResultType | null;
 }
 
+// List queries select only the summary columns; the optional rich fields are present only
+// in caches written before details moved to on-demand loading.
 interface DetailVocabularyItemRow {
   id: string;
   word: string;
   ipa_uk: string | null;
   primary_meaning_zh: string | null;
-  morphology_summary_zh: string | null;
-  memory_tip: string | null;
-  created_at: string;
+  morphology_summary_zh?: string | null;
+  memory_tip?: string | null;
+  created_at?: string;
   vocabulary_senses: {
     pos: string | null;
-    example_sentence: string | null;
-    example_translation_zh: string | null;
+    example_sentence?: string | null;
+    example_translation_zh?: string | null;
   }[];
   vocabulary_morphology_parts?:
     | {
@@ -202,13 +203,6 @@ function asArray<T>(value: T | T[] | null | undefined): T[] {
   return Array.isArray(value) ? value : [value];
 }
 
-function isMissingRichVocabularySchemaError(error: { message?: string } | null | undefined) {
-  const message = error?.message ?? '';
-  return ['morphology_summary_zh', 'vocabulary_morphology_parts', 'vocabulary_relations', 'sort_order'].some((part) =>
-    message.includes(part),
-  );
-}
-
 function formatDateTime(value: string | null): string {
   if (!value) return '未安排';
   return new Date(value).toLocaleString('zh-CN', {
@@ -278,59 +272,12 @@ function mapGroupWord(row: GroupWordRow): LibraryGroupWord | null {
   if (!vocabularyItem) return null;
 
   const reviewState = asArray(vocabularyItem.review_states)[0];
-  const relations = [...(vocabularyItem.vocabulary_relations ?? [])].sort(
-    (left, right) => (left.sort_order ?? 0) - (right.sort_order ?? 0),
-  );
-  const confusingPairs = toConfusingPairs(
-    [...(vocabularyItem.confused_words ?? [])]
-      .sort((left, right) => (left.sort_order ?? 0) - (right.sort_order ?? 0))
-      .map((item) => ({
-        word: item.confused_word ?? '',
-        difference_zh: item.difference_note_zh ?? '',
-      })),
-  ).filter((pair) => pair.word);
-  const confusingWord = confusingPairs[0];
-
-  const mapRelations = (type: 'derived' | 'synonym' | 'antonym'): EnrichedWordRelation[] =>
-    relations
-      .filter((relation) => relation.relation_type === type)
-      .map((relation) => ({
-        word: relation.related_word ?? '',
-        meaning_zh: relation.meaning_zh ?? '',
-        note_zh: relation.note_zh ?? '',
-      }))
-      .filter((relation) => relation.word);
-
   return {
     id: vocabularyItem.id,
     word: vocabularyItem.word,
     phonetic: vocabularyItem.ipa_uk ?? '',
     meaning: vocabularyItem.primary_meaning_zh ?? '',
-    memoryTip: vocabularyItem.memory_tip ?? '',
-    posTags: vocabularyItem.vocabulary_senses.map((sense) => sense.pos ?? '').filter(Boolean),
-    examples: vocabularyItem.vocabulary_senses
-      .map((sense) => ({
-        sentence: sense.example_sentence ?? '',
-        translation: sense.example_translation_zh ?? '',
-      }))
-      .filter((example) => example.sentence),
-    morphology: toWordMorphology({
-      summary_zh: vocabularyItem.morphology_summary_zh ?? '',
-      parts: [...(vocabularyItem.vocabulary_morphology_parts ?? [])]
-        .sort((left, right) => (left.sort_order ?? 0) - (right.sort_order ?? 0))
-        .map((part) => ({
-          text: part.part_text ?? '',
-          kind: part.part_kind ?? 'root',
-          meaning_zh: part.meaning_zh ?? '',
-          note_zh: part.note_zh ?? '',
-        })),
-    }),
-    derivedWords: toWordRelations(mapRelations('derived')),
-    synonyms: toWordRelations(mapRelations('synonym')),
-    antonyms: toWordRelations(mapRelations('antonym')),
-    confusingPairs,
-    confusingWord: confusingWord?.word ?? null,
-    confusingDiff: confusingWord?.difference ?? null,
+    ...mapVocabularyDetail(vocabularyItem),
     memoryState: reviewState?.memory_state ?? 'new',
     nextReviewAt: reviewState?.next_review_at ?? null,
     lastResult: reviewState?.last_result ?? null,
@@ -372,6 +319,48 @@ async function fetchLibraryGroupSummaries(userId: string): Promise<LibraryGroupS
   return rows.map(mapGroupSummary);
 }
 
+const LIBRARY_LIST_WORD_SELECT = `
+  sequence_no,
+  vocabulary_items!inner (
+    id,
+    word,
+    ipa_uk,
+    primary_meaning_zh,
+    vocabulary_senses ( pos ),
+    review_states (
+      memory_state,
+      next_review_at,
+      last_result
+    )
+  )
+`;
+const LIBRARY_WORD_PAGE_SIZE = 1000;
+const LIBRARY_GROUP_ID_CHUNK_SIZE = 100;
+
+// Summary rows for the given groups, in (group, sequence) order. Group IDs are chunked to
+// keep the request URL short, and each chunk is paged past PostgREST's 1000-row cap.
+async function fetchGroupWordRows(groupIds: string[]): Promise<GroupWordRow[]> {
+  const rows: GroupWordRow[] = [];
+  for (let offset = 0; offset < groupIds.length; offset += LIBRARY_GROUP_ID_CHUNK_SIZE) {
+    const chunk = groupIds.slice(offset, offset + LIBRARY_GROUP_ID_CHUNK_SIZE);
+    for (let from = 0; ; from += LIBRARY_WORD_PAGE_SIZE) {
+      const { data, error } = await supabase
+        .from('learning_group_words')
+        .select(LIBRARY_LIST_WORD_SELECT)
+        .in('learning_group_id', chunk)
+        .order('learning_group_id', { ascending: true })
+        .order('sequence_no', { ascending: true })
+        .order('id', { ascending: true })
+        .range(from, from + LIBRARY_WORD_PAGE_SIZE - 1);
+      if (error) throw error;
+      const page = (data ?? []) as unknown as GroupWordRow[];
+      rows.push(...page);
+      if (page.length < LIBRARY_WORD_PAGE_SIZE) break;
+    }
+  }
+  return rows;
+}
+
 async function fetchOfficialLibraryDetail(
   userId: string,
   libraryId: OfficialLibraryId,
@@ -400,98 +389,8 @@ async function fetchOfficialLibraryDetail(
     };
   }
 
-  const richWordSelect = `
-      sequence_no,
-      vocabulary_items!inner (
-        id,
-        word,
-        ipa_uk,
-        primary_meaning_zh,
-        morphology_summary_zh,
-        memory_tip,
-        created_at,
-        vocabulary_senses (
-          pos,
-          example_sentence,
-          example_translation_zh
-        ),
-        vocabulary_morphology_parts (
-          part_text,
-          part_kind,
-          meaning_zh,
-          note_zh,
-          sort_order
-        ),
-        vocabulary_relations (
-          relation_type,
-          related_word,
-          meaning_zh,
-          note_zh,
-          sort_order
-        ),
-        confused_words (
-          confused_word,
-          difference_note_zh,
-          sort_order
-        ),
-        review_states (
-          memory_state,
-          next_review_at,
-          last_result
-        )
-      )
-    `;
-  const legacyWordSelect = `
-      sequence_no,
-      vocabulary_items!inner (
-        id,
-        word,
-        ipa_uk,
-        primary_meaning_zh,
-        memory_tip,
-        created_at,
-        vocabulary_senses (
-          pos,
-          example_sentence,
-          example_translation_zh
-        ),
-        confused_words (
-          confused_word,
-          difference_note_zh
-        ),
-        review_states (
-          memory_state,
-          next_review_at,
-          last_result
-        )
-      )
-    `;
-
-  const initialResult = await supabase
-    .from('learning_group_words')
-    .select(richWordSelect)
-    .in(
-      'learning_group_id',
-      systemGroups.map((group) => group.id),
-    );
-
-  let data = (initialResult.data ?? []) as unknown as GroupWordRow[];
-  let error = initialResult.error;
-
-  if (error && isMissingRichVocabularySchemaError(error)) {
-    const fallbackResult = await supabase
-      .from('learning_group_words')
-      .select(legacyWordSelect)
-      .in(
-        'learning_group_id',
-        systemGroups.map((group) => group.id),
-      );
-
-    data = (fallbackResult.data ?? []) as unknown as GroupWordRow[];
-    error = fallbackResult.error;
-  }
-
-  if (error) throw error;
+  // List rows only need summary fields; rich fields load in the word drawer on demand.
+  const data = await fetchGroupWordRows(systemGroups.map((group) => group.id));
 
   const wordsById = new Map<string, LibraryGroupWord>();
   for (const row of data) {
@@ -509,72 +408,6 @@ async function fetchOfficialLibraryDetail(
 }
 
 async function fetchLibraryGroupDetail(userId: string, groupId: string): Promise<LibraryGroupDetailCacheData> {
-  const richWordSelect = `
-      sequence_no,
-      vocabulary_items!inner (
-        id,
-        word,
-        ipa_uk,
-        primary_meaning_zh,
-        morphology_summary_zh,
-        memory_tip,
-        created_at,
-        vocabulary_senses (
-          pos,
-          example_sentence,
-          example_translation_zh
-        ),
-        vocabulary_morphology_parts (
-          part_text,
-          part_kind,
-          meaning_zh,
-          note_zh,
-          sort_order
-        ),
-        vocabulary_relations (
-          relation_type,
-          related_word,
-          meaning_zh,
-          note_zh,
-          sort_order
-        ),
-        confused_words (
-          confused_word,
-          difference_note_zh,
-          sort_order
-        ),
-        review_states (
-          memory_state,
-          next_review_at,
-          last_result
-        )
-      )
-    `;
-  const legacyWordSelect = `
-      sequence_no,
-      vocabulary_items!inner (
-        id,
-        word,
-        ipa_uk,
-        primary_meaning_zh,
-        memory_tip,
-        created_at,
-        vocabulary_senses (
-          pos,
-          example_sentence,
-          example_translation_zh
-        ),
-        confused_words (
-          confused_word,
-          difference_note_zh
-        ),
-        review_states (
-          memory_state,
-          next_review_at,
-          last_result
-        )
-      )
-    `;
   const { data: groupData, error: groupError } = await supabase
     .from('learning_groups')
     .select(
@@ -602,27 +435,7 @@ async function fetchLibraryGroupDetail(userId: string, groupId: string): Promise
     };
   }
 
-  const initialWordResult = await supabase
-    .from('learning_group_words')
-    .select(richWordSelect)
-    .eq('learning_group_id', groupId)
-    .order('sequence_no', { ascending: true });
-
-  let wordData = (initialWordResult.data ?? []) as unknown as GroupWordRow[];
-  let wordError = initialWordResult.error;
-
-  if (wordError && isMissingRichVocabularySchemaError(wordError)) {
-    const fallbackResult = await supabase
-      .from('learning_group_words')
-      .select(legacyWordSelect)
-      .eq('learning_group_id', groupId)
-      .order('sequence_no', { ascending: true });
-
-    wordData = (fallbackResult.data ?? []) as unknown as GroupWordRow[];
-    wordError = fallbackResult.error;
-  }
-
-  if (wordError) throw wordError;
+  const wordData = await fetchGroupWordRows([groupId]);
 
   return {
     group: mapGroupSummary(groupData as LearningGroupRow),
@@ -630,7 +443,19 @@ async function fetchLibraryGroupDetail(userId: string, groupId: string): Promise
   };
 }
 
-function WordDetailDrawer({ word, onClose }: { word: LibraryGroupWord; onClose: () => void }) {
+function WordDetailDrawer({
+  word,
+  onClose,
+  detailsPending = false,
+  detailsFailed = false,
+}: {
+  word: LibraryGroupWord;
+  onClose: () => void;
+  detailsPending?: boolean;
+  detailsFailed?: boolean;
+}) {
+  const emptyText = (text: string) =>
+    detailsPending ? '正在加载…' : detailsFailed ? '详情加载失败，请关闭后重新打开。' : text;
   const { preferences } = useLearningPreferences();
   const [activeExampleKey, setActiveExampleKey] = useState<string | null>(null);
   const playbackRunIdRef = useRef(0);
@@ -755,14 +580,16 @@ function WordDetailDrawer({ word, onClose }: { word: LibraryGroupWord; onClose: 
               onPlayExample={({ sentence, key }) => {
                 void playExampleSentence(sentence, key);
               }}
-              emptyMessage="暂无例句。"
+              emptyMessage={emptyText('暂无例句。')}
               variant="drawer"
             />
           </section>
 
           <section className="glass rounded-2xl p-5">
             <p className="text-xs font-bold uppercase tracking-widest text-text-secondary">构词拆解</p>
-            <p className="mt-3 text-sm leading-6 text-text-primary">{word.morphology.summaryZh || '暂无构词信息。'}</p>
+            <p className="mt-3 text-sm leading-6 text-text-primary">
+              {word.morphology.summaryZh || emptyText('暂无构词信息。')}
+            </p>
 
             <div className="mt-4 space-y-3">
               {word.morphology.parts.length > 0 ? (
@@ -782,7 +609,7 @@ function WordDetailDrawer({ word, onClose }: { word: LibraryGroupWord; onClose: 
                   </div>
                 ))
               ) : (
-                <p className="text-sm leading-6 text-text-secondary">暂无构词信息。</p>
+                <p className="text-sm leading-6 text-text-secondary">{emptyText('暂无构词信息。')}</p>
               )}
             </div>
 
@@ -802,7 +629,7 @@ function WordDetailDrawer({ word, onClose }: { word: LibraryGroupWord; onClose: 
                   ))}
                 </div>
               ) : (
-                <p className="mt-3 text-sm leading-6 text-text-secondary">暂无派生词。</p>
+                <p className="mt-3 text-sm leading-6 text-text-secondary">{emptyText('暂无派生词。')}</p>
               )}
             </div>
           </section>
@@ -826,7 +653,7 @@ function WordDetailDrawer({ word, onClose }: { word: LibraryGroupWord; onClose: 
                     ))}
                   </div>
                 ) : (
-                  <p className="mt-3 text-sm leading-6 text-text-secondary">暂无近义词。</p>
+                  <p className="mt-3 text-sm leading-6 text-text-secondary">{emptyText('暂无近义词。')}</p>
                 )}
               </div>
 
@@ -846,7 +673,7 @@ function WordDetailDrawer({ word, onClose }: { word: LibraryGroupWord; onClose: 
                     ))}
                   </div>
                 ) : (
-                  <p className="mt-3 text-sm leading-6 text-text-secondary">暂无反义词。</p>
+                  <p className="mt-3 text-sm leading-6 text-text-secondary">{emptyText('暂无反义词。')}</p>
                 )}
               </div>
             </div>
@@ -864,7 +691,7 @@ function WordDetailDrawer({ word, onClose }: { word: LibraryGroupWord; onClose: 
                 ))}
               </div>
             ) : (
-              <p className="mt-3 text-sm leading-6 text-text-secondary">暂无易混词信息。</p>
+              <p className="mt-3 text-sm leading-6 text-text-secondary">{emptyText('暂无易混词信息。')}</p>
             )}
           </section>
 
@@ -881,6 +708,12 @@ function WordDetailDrawer({ word, onClose }: { word: LibraryGroupWord; onClose: 
       </motion.aside>
     </>
   );
+}
+
+function LazyWordDetailDrawer({ word, onClose }: { word: LibraryGroupWord; onClose: () => void }) {
+  const { detail, isLoading, failed } = useVocabularyDetail(word.id);
+  const detailedWord = useMemo(() => (detail ? { ...word, ...detail } : word), [detail, word]);
+  return <WordDetailDrawer word={detailedWord} onClose={onClose} detailsPending={isLoading} detailsFailed={failed} />;
 }
 
 function LibraryLoading({ message }: { message: string }) {
@@ -1421,7 +1254,7 @@ export const OfficialLibraryDetailView = ({
       </div>
 
       <AnimatePresence>
-        {selectedWord && <WordDetailDrawer word={selectedWord} onClose={() => setSelectedId(null)} />}
+        {selectedWord && <LazyWordDetailDrawer word={selectedWord} onClose={() => setSelectedId(null)} />}
       </AnimatePresence>
     </>
   );
@@ -1684,7 +1517,7 @@ export const LibraryGroupDetailView = ({
       </div>
 
       <AnimatePresence>
-        {selectedWord && <WordDetailDrawer word={selectedWord} onClose={() => setSelectedId(null)} />}
+        {selectedWord && <LazyWordDetailDrawer word={selectedWord} onClose={() => setSelectedId(null)} />}
       </AnimatePresence>
 
       <AnimatePresence>

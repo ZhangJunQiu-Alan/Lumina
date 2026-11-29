@@ -1,16 +1,13 @@
 import type { PronunciationLocale, Word } from '../types';
 import { fetchWordAudioUrl, primeWordAudioUrl } from './wordAudio';
-import { lookupWord } from './wordLookup';
+import { getCachedWordLookup, prefetchWordLookups } from './wordLookup';
 
-function getLookupAudioUrl(result: Awaited<ReturnType<typeof lookupWord>>, locale: PronunciationLocale) {
+function primeLookupAudio(word: string, locale: PronunciationLocale) {
+  const result = getCachedWordLookup(word);
   if (!result) return null;
-  return locale === 'uk' ? result.vocabulary_item.audio_uk_url : result.vocabulary_item.audio_us_url;
-}
 
-function primeLookupAudio(result: Awaited<ReturnType<typeof lookupWord>>, locale: PronunciationLocale) {
-  const lookupAudioUrl = getLookupAudioUrl(result, locale);
-  const canonicalWord = result?.vocabulary_item.word.trim();
-
+  const canonicalWord = result.vocabulary_item.word.trim();
+  const lookupAudioUrl = locale === 'uk' ? result.vocabulary_item.audio_uk_url : result.vocabulary_item.audio_us_url;
   if (canonicalWord && lookupAudioUrl) {
     primeWordAudioUrl(canonicalWord, locale, lookupAudioUrl);
   }
@@ -28,33 +25,29 @@ export function preloadWordPronunciation(word: Word, locale: PronunciationLocale
   return fetchWordAudioUrl(word.word, locale);
 }
 
-async function preloadClickableWordResource(word: string, locale: PronunciationLocale) {
-  const lookupRequest = lookupWord(word);
-  const directAudioRequest = fetchWordAudioUrl(word, locale);
-
-  const lookupResult = await lookupRequest;
-  const { canonicalWord, lookupAudioUrl } = primeLookupAudio(lookupResult, locale);
-
-  if (!lookupAudioUrl && canonicalWord && canonicalWord.toLowerCase() !== word.trim().toLowerCase()) {
-    await fetchWordAudioUrl(canonicalWord, locale);
-  }
-
-  await directAudioRequest;
-}
-
-async function preloadClickableWordLookup(word: string, locale: PronunciationLocale) {
-  const lookupResult = await lookupWord(word);
-  primeLookupAudio(lookupResult, locale);
-}
-
+/**
+ * High-value words: one batched lookup, then a direct audio request only for words the
+ * lookup did not already supply a pronunciation URL for (that request may synthesize TTS).
+ */
 export async function preloadClickableWordResources(words: string[], locale: PronunciationLocale) {
   if (words.length === 0) return;
 
-  await Promise.allSettled(words.map((word) => preloadClickableWordResource(word, locale)));
+  await prefetchWordLookups(words);
+  await Promise.allSettled(
+    words.map((word) => {
+      const primed = primeLookupAudio(word, locale);
+      if (primed?.lookupAudioUrl) return Promise.resolve(primed.lookupAudioUrl);
+      return fetchWordAudioUrl(primed?.canonicalWord || word, locale);
+    }),
+  );
 }
 
+/** Context words: one batched lookup, never a direct audio request. */
 export async function preloadClickableWordLookups(words: string[], locale: PronunciationLocale) {
   if (words.length === 0) return;
 
-  await Promise.allSettled(words.map((word) => preloadClickableWordLookup(word, locale)));
+  await prefetchWordLookups(words);
+  for (const word of words) {
+    primeLookupAudio(word, locale);
+  }
 }

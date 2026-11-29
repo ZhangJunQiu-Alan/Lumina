@@ -238,10 +238,14 @@ export function useHomeStats({
 
       const timeZone = resolveBrowserTimeZone();
       const mustRefreshHomeOverview = options.forceRefresh || homeOverviewDirtyRef.current;
+      // No stored overview for today (first load, or the routine day rolled over): the query
+      // key has no date, so don't let a <60s-old in-memory result from yesterday stand in.
+      let hasStoredOverview = false;
       if (mustRefreshHomeOverview) {
         invalidateCachedHomeOverview(user.id, timeZone);
       } else {
         const cached = readCachedHomeOverview(user.id, timeZone);
+        hasStoredOverview = Boolean(cached);
         const activeGroupId = activeLearningGroupIdRef.current ?? activeSessionSeedRef.current?.groupId ?? null;
         if (cached && isCachedHomeOverviewCompatibleWithActiveLearningGroup(cached.stats, activeGroupId)) {
           if (options.preferCache || !hasTrustedHomeStatsRef.current) {
@@ -267,7 +271,7 @@ export function useHomeStats({
           const overview = await queryClient.fetchQuery({
             queryKey: queryKeys.home.overview(user.id, timeZone),
             queryFn: () => fetchHomeOverview(timeZone),
-            staleTime: mustRefreshHomeOverview ? 0 : 60 * 1000,
+            staleTime: mustRefreshHomeOverview || !hasStoredOverview ? 0 : 60 * 1000,
           });
           if (userIdRef.current !== user.id || homeStatsRequestIdRef.current !== requestId) {
             return;
@@ -411,7 +415,9 @@ export function useHomeStats({
     const onVisible = () => {
       if (document.visibilityState !== 'visible') return;
       clearTimeout(timer);
-      void fetchStats({ forceRefresh: true });
+      // Tab switches are frequent; reuse the overview while the 5-minute cache is fresh.
+      // Dirty state and a new routine day still force a refetch inside fetchStats.
+      void fetchStats({ preferCache: true });
       schedule();
     };
     schedule();
