@@ -5,6 +5,7 @@ import { spring } from '../../lib/motion';
 import { ClozePrompt, CLOZE_BLANK } from '../../lib/cloze';
 import type { PronunciationLocale } from '../../types';
 import { ClickableText, type WordClickHandler } from '../shared/ClickableText';
+import { studyModLabel } from './studyShortcuts';
 
 function renderSlots(expectedForm: string, inputValue: string) {
   return Array.from({ length: expectedForm.length }, (_, i) => (
@@ -82,6 +83,7 @@ export const Round2ClozePrompt = ({
   const hasPhonetic = Boolean(phonetic);
   const displayTranslation = translationText ?? prompt.translation;
   const displayWordInfo = wordInfoText || '根据语境听写单词';
+  const playLabel = isSentencePlaying ? '停止朗读完整例句' : '播放完整例句';
 
   return (
     <div className="mx-auto max-w-3xl">
@@ -114,8 +116,8 @@ export const Round2ClozePrompt = ({
               onPlaySentence();
             }}
             disabled={!canPlaySentenceAudio}
-            aria-label={isSentencePlaying ? '停止朗读完整例句' : '播放完整例句'}
-            title={isSentencePlaying ? '停止朗读完整例句' : '播放完整例句'}
+            aria-label={playLabel}
+            title={canPlaySentenceAudio ? `${playLabel} (${studyModLabel};)` : playLabel}
             className="inline-flex items-center gap-1.5 rounded-full bg-[#eaf2ff] px-3 py-1 text-[11px] font-black uppercase tracking-[0.16em] text-[#2563eb] transition-colors hover:bg-[#dbeafe] disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-[#eaf2ff]"
           >
             {isSentencePlaying ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Volume2 className="h-3.5 w-3.5" />}

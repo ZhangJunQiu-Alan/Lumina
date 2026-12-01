@@ -2,7 +2,7 @@ import React from 'react';
 import { CheckCircle2 } from 'lucide-react';
 import type { PronunciationLocale, Word } from '../../../types';
 import type { WordClickHandler } from '../../shared/ClickableText';
-import { cx, PronunciationControls, WordSenseList } from '../../shared/LearningUI';
+import { cx, PronunciationReplayButton, WordSenseList } from '../../shared/LearningUI';
 import {
   Round1ConfusingCard,
   Round1LookupText,
@@ -15,8 +15,8 @@ export interface Round1ViewProps {
   viewedWord: Word;
   displayedPhonetic: string;
   audioLocale: PronunciationLocale;
-  activePronunciationLocale: PronunciationLocale | null;
-  onPlayAudio: (locale: PronunciationLocale) => void;
+  isPronunciationPlaying: boolean;
+  onPlayAudio: () => void;
   lookupTargetWords?: ReadonlySet<string>;
   openPopover?: WordClickHandler;
   round1MemoryTip?: string | null;
@@ -38,7 +38,7 @@ export const Round1View: React.FC<Round1ViewProps> = ({
   viewedWord,
   displayedPhonetic,
   audioLocale,
-  activePronunciationLocale,
+  isPronunciationPlaying,
   onPlayAudio,
   lookupTargetWords,
   openPopover,
@@ -66,29 +66,29 @@ export const Round1View: React.FC<Round1ViewProps> = ({
               round1MemoryTip ? 'lg:grid-cols-[minmax(0,1fr)_minmax(300px,30vw)]' : 'lg:grid-cols-1',
             )}
           >
-            <div className="min-w-0 space-y-3 sm:space-y-4">
-              <PronunciationControls
-                phonetic={displayedPhonetic}
-                audioLocale={audioLocale}
-                activePronunciationLocale={activePronunciationLocale}
-                size="small"
-                onPlay={onPlayAudio}
-              />
-
+            <div className="min-w-0">
               <div
                 className={cx(
                   'flex min-w-0 flex-col gap-2',
                   round1MemoryTip ? '2xl:flex-row 2xl:items-start 2xl:gap-6' : 'lg:flex-row lg:items-start lg:gap-6',
                 )}
               >
-                <div className={cx('min-w-0', round1MemoryTip ? '2xl:flex-shrink-0' : 'lg:flex-shrink-0')}>
-                  <p className="max-w-full text-[clamp(1.296rem,7.2vw,3.024rem)] font-black leading-tight tracking-tight text-text-primary [overflow-wrap:anywhere]">
-                    <Round1LookupText
-                      text={viewedWord.word}
-                      targetWords={lookupTargetWords}
-                      onWordClick={openPopover}
-                    />
-                  </p>
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 pr-12 sm:pr-0">
+                    <p className="max-w-full text-[clamp(1.296rem,7.2vw,3.024rem)] font-black leading-tight tracking-tight text-text-primary [overflow-wrap:anywhere]">
+                      <Round1LookupText
+                        text={viewedWord.word}
+                        targetWords={lookupTargetWords}
+                        onWordClick={openPopover}
+                      />
+                    </p>
+                    {displayedPhonetic && (
+                      <span className="max-w-full text-sm font-medium text-text-secondary [overflow-wrap:anywhere] sm:text-base">
+                        {displayedPhonetic}
+                      </span>
+                    )}
+                    <PronunciationReplayButton isPlaying={isPronunciationPlaying} onPlay={onPlayAudio} />
+                  </div>
                   {viewedWord.ner_entities.length > 0 && (
                     <div className="mt-2 flex flex-wrap items-center gap-1.5">
                       {viewedWord.ner_entities.map((entity, index) => (

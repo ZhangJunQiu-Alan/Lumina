@@ -15,7 +15,7 @@ export function useLearningAudio({ currentWord, canPlayExampleAudio = true }: Us
   const preferencesRef = useRef(preferences);
   preferencesRef.current = preferences;
 
-  const [audioLocale, setAudioLocale] = useState<PronunciationLocale>(preferences.defaultPronunciationLocale);
+  const audioLocale = preferences.defaultPronunciationLocale;
   const [audioError, setAudioError] = useState('');
   const [playbackTarget, setPlaybackTarget] = useState<PlaybackTarget | null>(null);
 
@@ -248,8 +248,6 @@ export function useLearningAudio({ currentWord, canPlayExampleAudio = true }: Us
   );
 
   useEffect(() => {
-    const locale = preferences.defaultPronunciationLocale;
-    setAudioLocale(locale);
     stopPlayback();
     setAudioError('');
     if (!currentWord) return;
@@ -258,21 +256,20 @@ export function useLearningAudio({ currentWord, canPlayExampleAudio = true }: Us
       return;
     }
 
-    void playAudioSequence(currentWord, locale, preferences.autoPlayRepeatCount, preferences.autoPlayRepeatGapMs);
+    void playAudioSequence(currentWord, audioLocale, preferences.autoPlayRepeatCount, preferences.autoPlayRepeatGapMs);
   }, [
+    audioLocale,
     currentWord,
     playAudioSequence,
     preferences.autoPlayEnabled,
     preferences.autoPlayRepeatCount,
     preferences.autoPlayRepeatGapMs,
-    preferences.defaultPronunciationLocale,
     preferences.speechPlaybackRate,
     stopPlayback,
   ]);
 
   return {
     audioLocale,
-    setAudioLocale,
     activePronunciationLocale,
     activeExampleKey,
     playbackTarget,

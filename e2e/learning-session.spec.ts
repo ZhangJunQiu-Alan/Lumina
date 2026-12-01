@@ -39,7 +39,7 @@ test.describe('Learning Session E2E Suite', () => {
     await expect(page.locator('body')).toContainText(/回忆|Round2|写出英文词形|填入正确词形|选择/i);
   });
 
-  test('interacts with Round 2 choices and advances session', async ({ page }) => {
+  test('reveals Round 2 meanings without four-choice options', async ({ page }) => {
     await setupApiMocks(page, { authenticated: true, words: MOCK_WORDS });
     await page.goto('/app/home');
 
@@ -56,11 +56,12 @@ test.describe('Learning Session E2E Suite', () => {
     await round1Input.fill('catalyst');
     await round1Input.press('Enter');
 
-    // In Round 2, if choice options are present, select the matching option
-    const choiceButton = page.locator('button[aria-label*="Round2 选项"]').first();
-    if (await choiceButton.isVisible({ timeout: 3000 }).catch(() => false)) {
-      await choiceButton.click();
-      await expect(page.locator('body')).not.toBeEmpty();
-    }
+    // Round 2 is the original look-at-the-word, recall-the-meaning card
+    const revealButton = page.getByRole('button', { name: '展开释义' });
+    await expect(revealButton).toBeVisible();
+    await expect(page.locator('button[aria-label*="Round2 选项"]')).toHaveCount(0);
+    await revealButton.click();
+    await expect(page.getByRole('button', { name: '不认识' })).toBeVisible();
+    await expect(page.getByRole('button', { name: '继续下一个词' })).toBeVisible();
   });
 });

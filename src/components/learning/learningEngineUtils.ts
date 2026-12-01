@@ -83,9 +83,18 @@ export function getWrongAnswerRequeueIndex(currentIndex: number, queueLength: nu
   return Math.min(safeCurrentIndex + interveningWordCount + 1, safeQueueLength);
 }
 
+export function isTextInputTarget(target: EventTarget | null): target is HTMLInputElement {
+  return target instanceof HTMLInputElement && /^(text|search|tel|url|password|email)$/.test(target.type);
+}
+
 export function isTextEditingTarget(target: EventTarget | null) {
-  if (!(target instanceof HTMLElement)) return false;
-  return target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target.isContentEditable;
+  if (!(target instanceof Element)) return false;
+  if (target instanceof HTMLInputElement) return target.type === 'number' || isTextInputTarget(target);
+  if (target instanceof HTMLTextAreaElement) return true;
+  const editable = target.closest(
+    '[contenteditable=""], [contenteditable="true" i], [contenteditable="plaintext-only" i], [contenteditable="false" i]',
+  );
+  return Boolean(editable && editable.getAttribute('contenteditable')?.toLowerCase() !== 'false');
 }
 
 export function formatClozeWordInfo(pos: string | undefined | null, meaning: string | undefined | null) {

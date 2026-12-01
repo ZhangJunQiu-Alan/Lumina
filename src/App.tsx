@@ -6,7 +6,7 @@
 import React, { useState, useRef, useEffect, useCallback, Suspense, lazy } from 'react';
 import { motion } from 'motion/react';
 import { duration, ease } from './lib/motion';
-import { AlertCircle, ArrowLeft, Loader2, Settings } from 'lucide-react';
+import { AlertCircle, ArrowLeft, Keyboard, Loader2, Settings } from 'lucide-react';
 import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import {
   HomeOfficialLibraryOption,
@@ -21,6 +21,9 @@ import {
 import { Sidebar } from './components/layout/Sidebar';
 import { WhatsNewModal } from './components/shared/WhatsNewModal';
 import { SessionSettingsDrawer } from './components/settings/SessionSettingsDrawer';
+import { StudyShortcutHelp } from './components/learning/views/StudyShortcutHelp';
+import { isTextEditingTarget } from './components/learning/learningEngineUtils';
+import { isMacStudyPlatform, matchStudyShortcut, shouldIgnoreStudyKey } from './components/learning/studyShortcuts';
 import { fetchDueReviewWords } from './lib/reviewApi';
 import { attemptBuffer } from './lib/attemptBuffer';
 import { readLocal, writeLocal } from './lib/durableStorage';
@@ -234,6 +237,7 @@ export default function App() {
   const [reviewSummary, setReviewSummary] = useState<ReviewSummaryItem[]>([]);
   const [sessionStartError, setSessionStartError] = useState('');
   const [isSessionSettingsOpen, setIsSessionSettingsOpen] = useState(false);
+  const [isSessionShortcutHelpOpen, setIsSessionShortcutHelpOpen] = useState(false);
   const isSessionRoute = location.pathname.startsWith('/app/session');
   const routeSection = location.pathname.split('/')[2] ?? '';
   const isHomeRoute = location.pathname.startsWith('/app/home');
@@ -1268,6 +1272,7 @@ export default function App() {
   useEffect(() => {
     if (!isSessionRoute) {
       setIsSessionSettingsOpen(false);
+      setIsSessionShortcutHelpOpen(false);
       cancelArticleGeneration();
     }
   }, [cancelArticleGeneration, isSessionRoute]);
@@ -1310,6 +1315,37 @@ export default function App() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isSessionSettingsOpen]);
 
+  useEffect(() => {
+    if (!isSessionRoute) return;
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || shouldIgnoreStudyKey(event)) return;
+
+      if (event.code === 'Escape' && isSessionShortcutHelpOpen && !event.altKey && !event.ctrlKey && !event.metaKey) {
+        event.preventDefault();
+        setIsSessionShortcutHelpOpen(false);
+        return;
+      }
+
+      const target = event.target instanceof Element ? event.target : document.activeElement;
+      const shortcut = matchStudyShortcut(event, {
+        isMac: isMacStudyPlatform,
+        isTyping: isTextEditingTarget(target),
+        inputIsEmpty: false,
+      });
+      if (shortcut === 'settings') {
+        event.preventDefault();
+        setIsSessionSettingsOpen((open) => !open);
+      } else if (shortcut === 'help') {
+        event.preventDefault();
+        setIsSessionShortcutHelpOpen((open) => !open);
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isSessionRoute, isSessionShortcutHelpOpen]);
+
   const sessionSettingsButton = isSessionRoute ? (
     <button
       type="button"
@@ -1328,6 +1364,23 @@ export default function App() {
     >
       <Settings className="h-6 w-6" strokeWidth={2.25} />
     </button>
+  ) : null;
+
+  const sessionActions = isSessionRoute ? (
+    <div className="flex shrink-0 items-center gap-2 sm:gap-3">
+      <button
+        type="button"
+        data-session-shortcut-help-toggle
+        aria-label="键盘快捷键"
+        aria-haspopup="dialog"
+        title="键盘快捷键"
+        onClick={() => setIsSessionShortcutHelpOpen(true)}
+        className="hidden h-7 w-7 items-center justify-center rounded-lg text-[#8f826d] transition-colors hover:bg-black/5 hover:text-[#4f46e5] sm:inline-flex"
+      >
+        <Keyboard className="h-5 w-5" />
+      </button>
+      {sessionSettingsButton}
+    </div>
   ) : null;
 
   const sessionBackButton = isSessionRoute ? (
@@ -1408,7 +1461,13 @@ export default function App() {
               onPointerDownCapture={(event) => {
                 if (!isSessionRoute || !isSessionSettingsOpen) return;
                 const target = event.target as HTMLElement;
-                if (target.closest('[data-session-settings-toggle], [data-session-back-button]')) return;
+                if (
+                  target.closest(
+                    '[data-session-settings-toggle], [data-session-back-button], [data-session-shortcut-help-toggle]',
+                  )
+                ) {
+                  return;
+                }
                 setIsSessionSettingsOpen(false);
                 event.preventDefault();
                 event.stopPropagation();
@@ -1548,7 +1607,7 @@ export default function App() {
                             articleReinforcementEnabled={ARTICLE_REINFORCEMENT_ENABLED}
                             round1CanWaitForMoreWords={round1CanWaitForMoreWords}
                             sessionLeadingAction={sessionBackButton}
-                            sessionActions={sessionSettingsButton}
+                            sessionActions={sessionActions}
                             onNavigateHome={() => navigateWithFreshHomeStats('/app/home')}
                             onRetryArticleGeneration={handleRetryArticleGeneration}
                             onRoundComplete={handleRoundComplete}
@@ -1591,6 +1650,9 @@ export default function App() {
               isOpen={isSessionRoute && isSessionSettingsOpen}
               onClose={() => setIsSessionSettingsOpen(false)}
             />
+            {isSessionRoute && isSessionShortcutHelpOpen && (
+              <StudyShortcutHelp onClose={() => setIsSessionShortcutHelpOpen(false)} />
+            )}
           </div>
         </div>
       </WordPopoverProvider>

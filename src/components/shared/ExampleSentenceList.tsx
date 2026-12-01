@@ -1,6 +1,7 @@
 import { Loader2, Volume2 } from 'lucide-react';
 import { PronunciationLocale } from '../../types';
 import { ClickableText, type WordClickHandler } from './ClickableText';
+import { studyModLabel } from '../learning/studyShortcuts';
 
 export interface ExampleSentenceItem {
   key: string;
@@ -44,6 +45,7 @@ export function ExampleSentenceList({
   variant = 'panel',
   targetWords,
   onWordClick,
+  hasStudyShortcut = false,
 }: {
   items: ExampleSentenceItem[];
   locale: PronunciationLocale;
@@ -54,6 +56,7 @@ export function ExampleSentenceList({
   variant?: ExampleSentenceVariant;
   targetWords?: ReadonlySet<string>;
   onWordClick?: WordClickHandler;
+  hasStudyShortcut?: boolean;
 }) {
   const listClassName = variant === 'drawer' ? 'mt-3 space-y-4' : 'space-y-3';
   const cardClassName =
@@ -85,8 +88,9 @@ export function ExampleSentenceList({
 
   return (
     <div className={listClassName}>
-      {items.map((item) => {
+      {items.map((item, index) => {
         const isPlaying = activeExampleKey === item.key;
+        const playLabel = getAriaLabel(locale, isPlaying);
 
         return (
           <div key={item.key} className={cardClassName}>
@@ -99,7 +103,8 @@ export function ExampleSentenceList({
                 type="button"
                 onClick={() => onPlayExample(item)}
                 disabled={!canPlayAudio}
-                aria-label={getAriaLabel(locale, isPlaying)}
+                aria-label={playLabel}
+                title={hasStudyShortcut && index === 0 && canPlayAudio ? `${playLabel} (${studyModLabel};)` : undefined}
                 className={cx(
                   buttonClassName,
                   !canPlayAudio && 'cursor-not-allowed opacity-45 hover:text-text-secondary',

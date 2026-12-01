@@ -2,7 +2,7 @@
 // LearningEngine.tsx. These are stateless render helpers — all data and
 // callbacks arrive via props.
 import React from 'react';
-import { motion } from 'motion/react';
+import { motion, useIsPresent } from 'motion/react';
 import { spring } from '../../lib/motion';
 import { CheckCircle2, XCircle } from 'lucide-react';
 import { PronunciationLocale, RoundType, Word } from '../../types';
@@ -26,55 +26,72 @@ export const AnswerFeedbackCard = ({
   clozePrompt,
   isWrong = false,
   wrongInput = null,
+  phonetic,
+  replayButton,
 }: {
   word: Word;
   clozePrompt: ClozePrompt | null;
   isWrong?: boolean;
   wrongInput?: string | null;
-}) => (
-  <motion.div
-    initial={{ opacity: 0, y: 18, scale: 0.96 }}
-    animate={{ opacity: 1, y: 0, scale: 1 }}
-    exit={{ opacity: 0, y: 10 }}
-    transition={spring.gentle}
-    className={cx(
-      'mx-auto w-fit max-w-full rounded-[22px] px-5 py-4 text-left font-bold text-white shadow-xl',
-      isWrong ? 'bg-apple-red shadow-apple-red/20' : 'bg-[#10B981] shadow-[#10B981]/20',
-    )}
-  >
-    <div className="flex items-start gap-4">
-      <motion.div
-        initial={{ scale: 0, rotate: -45 }}
-        animate={{ scale: 1, rotate: 0 }}
-        transition={{ ...spring.pop, delay: 0.08 }}
-        className="mt-1 flex-shrink-0"
-      >
-        {isWrong ? <XCircle className="h-6 w-6" /> : <CheckCircle2 className="h-6 w-6" />}
-      </motion.div>
-      <div className="space-y-3">
-        <div>
-          <p className="text-[10px] uppercase tracking-widest opacity-70">
-            {isWrong ? '答案有误 · 正确答案如下' : '回答正确'}
-          </p>
-          <div className="mt-1 flex flex-wrap items-baseline gap-3">
-            <p className="text-lg font-black leading-none md:text-xl">
-              {clozePrompt ? clozePrompt.expectedForm : word.word}
+  phonetic?: string;
+  replayButton?: React.ReactNode;
+}) => {
+  const isPresent = useIsPresent();
+
+  return (
+    <motion.div
+      initial={{ opacity: 0, y: 18, scale: 0.96 }}
+      animate={{ opacity: 1, y: 0, scale: 1 }}
+      exit={{ opacity: 0, y: 10 }}
+      transition={spring.gentle}
+      className={cx(
+        'mx-auto w-fit max-w-full rounded-[22px] px-5 py-4 text-left font-bold text-white shadow-xl',
+        isWrong ? 'bg-apple-red shadow-apple-red/20' : 'bg-[#10B981] shadow-[#10B981]/20',
+      )}
+    >
+      <div className="flex items-start gap-4">
+        <motion.div
+          initial={{ scale: 0, rotate: -45 }}
+          animate={{ scale: 1, rotate: 0 }}
+          transition={{ ...spring.pop, delay: 0.08 }}
+          className="mt-1 flex-shrink-0"
+        >
+          {isWrong ? <XCircle className="h-6 w-6" /> : <CheckCircle2 className="h-6 w-6" />}
+        </motion.div>
+        <div className="min-w-0 space-y-3">
+          <div>
+            <p className="text-[10px] uppercase tracking-widest opacity-70">
+              {isWrong ? '答案有误 · 正确答案如下' : '回答正确'}
             </p>
-            {clozePrompt && clozePrompt.expectedForm !== clozePrompt.baseForm && (
-              <p className="text-xs font-medium opacity-70">原形 · {clozePrompt.baseForm}</p>
-            )}
-            {isWrong && wrongInput && (
-              <p className="text-sm font-medium line-through opacity-60">你的答案：{wrongInput}</p>
-            )}
+            <div className="mt-1 flex flex-wrap items-baseline gap-x-3 gap-y-1">
+              <p className="max-w-full text-lg font-black leading-none [overflow-wrap:anywhere] md:text-xl">
+                {clozePrompt ? clozePrompt.expectedForm : word.word}
+              </p>
+              {phonetic && (
+                <span
+                  aria-label="当前词音标"
+                  className="max-w-full text-sm font-medium text-white/90 [overflow-wrap:anywhere]"
+                >
+                  {phonetic}
+                </span>
+              )}
+              {isPresent && replayButton}
+              {clozePrompt && clozePrompt.expectedForm !== clozePrompt.baseForm && (
+                <p className="text-xs font-medium opacity-70">原形 · {clozePrompt.baseForm}</p>
+              )}
+              {isWrong && wrongInput && (
+                <p className="text-sm font-medium line-through opacity-60">你的答案：{wrongInput}</p>
+              )}
+            </div>
+          </div>
+          <div className="[&_p]:text-white [&_span]:bg-white/16 [&_span]:text-white/90">
+            <WordSenseList word={word} compact />
           </div>
         </div>
-        <div className="[&_p]:text-white [&_span]:bg-white/16 [&_span]:text-white/90">
-          <WordSenseList word={word} compact />
-        </div>
       </div>
-    </div>
-  </motion.div>
-);
+    </motion.div>
+  );
+};
 
 export const Round1LookupText = ({
   text,
@@ -288,6 +305,7 @@ export const Round1ConfusingCard = ({
             <div className="mt-2">
               <ExampleSentenceList
                 items={exampleItems}
+                hasStudyShortcut
                 locale={exampleLocale}
                 activeExampleKey={activeExampleKey}
                 canPlayAudio={canPlayExampleAudio}
@@ -328,6 +346,7 @@ export const InputSessionShell = ({
   sessionLeadingAction,
   sessionActions,
   main,
+  footer,
 }: {
   type: RoundType;
   currentIndex: number;
@@ -335,6 +354,7 @@ export const InputSessionShell = ({
   sessionLeadingAction?: React.ReactNode;
   sessionActions?: React.ReactNode;
   main: React.ReactNode;
+  footer?: React.ReactNode;
 }) => (
   <div className="input-session-shell mx-auto flex h-full min-h-0 w-full flex-col gap-3 sm:gap-4">
     <header className="grid shrink-0 grid-cols-[minmax(0,1fr)] items-center sm:grid-cols-[3.5rem_minmax(0,1fr)_3.5rem] sm:gap-3">
@@ -349,6 +369,7 @@ export const InputSessionShell = ({
     </header>
 
     <div className="input-session-shell__body min-w-0 flex-1 min-h-0">{main}</div>
+    {footer}
   </div>
 );
 

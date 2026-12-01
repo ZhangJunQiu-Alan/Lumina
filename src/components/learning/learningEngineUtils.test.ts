@@ -115,11 +115,21 @@ describe('stripDiacritics', () => {
 });
 
 describe('isTextEditingTarget', () => {
-  it('returns true for inputs/textareas and a falsy value otherwise', () => {
-    expect(isTextEditingTarget(document.createElement('input'))).toBe(true);
+  it('identifies text fields and editable content', () => {
+    const input = document.createElement('input');
+    expect(isTextEditingTarget(input)).toBe(true);
+    input.type = 'checkbox';
+    expect(isTextEditingTarget(input)).toBe(false);
     expect(isTextEditingTarget(document.createElement('textarea'))).toBe(true);
-    // Non-editable elements fall through to `isContentEditable` (undefined in jsdom) — falsy either way.
-    expect(isTextEditingTarget(document.createElement('div'))).toBeFalsy();
+
+    const editable = document.createElement('div');
+    editable.setAttribute('contenteditable', 'plaintext-only');
+    const child = editable.appendChild(document.createElement('span'));
+    expect(isTextEditingTarget(child)).toBe(true);
+    child.setAttribute('contenteditable', 'false');
+    expect(isTextEditingTarget(child)).toBe(false);
+
+    expect(isTextEditingTarget(document.createElement('div'))).toBe(false);
     expect(isTextEditingTarget(null)).toBe(false);
   });
 });

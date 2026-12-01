@@ -4,8 +4,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { LearningPreferences, PersistedLearningSession, Word } from '../../types';
 import { attemptBuffer } from '../../lib/attemptBuffer';
 import { fetchExampleAudioUrl } from '../../lib/exampleAudio';
-import { markReviewWordMastered } from '../../lib/reviewApi';
+import { markReviewWordMastered, markReviewWordUnknown } from '../../lib/reviewApi';
 import { LearningEngine, type LearningSessionSnapshot } from './LearningEngine';
+import { isMacStudyPlatform } from './studyShortcuts';
 import { getWrongAnswerRequeueIndex } from './learningEngineUtils';
 
 const testState = vi.hoisted(() => ({
@@ -356,6 +357,54 @@ describe('LearningEngine autoplay', () => {
     expect(AudioMock).toHaveBeenCalledWith('https://example.com/daily-uk.mp3');
   });
 
+  it.each(['round1', 'round2', 'round3', 'review'] as const)(
+    'replays the updated default pronunciation in %s',
+    async (type) => {
+      const { AudioMock, instances } = installAudioMock();
+      const word = makeWord({ ipa_uk: '/ˈdeɪ.li/', ipa_us: '/ˈdeɪli/' });
+      const props = { type, words: [word], onComplete: vi.fn() };
+      const { rerender } = render(<LearningEngine {...props} />);
+
+      expect(screen.getByText('/ˈdeɪ.li/')).toBeInTheDocument();
+      const replayButton = screen.getByRole('button', { name: '播放发音' });
+      expect(replayButton).toHaveAttribute('title', isMacStudyPlatform ? "播放发音 (⌘')" : "播放发音 (Ctrl+')");
+      expect(screen.queryByRole('button', { name: /^(再听 )?(UK|US)$/ })).not.toBeInTheDocument();
+
+      fireEvent.click(replayButton);
+      await waitFor(() => expect(AudioMock).toHaveBeenCalledWith(word.audio_uk_url));
+      expect(replayButton.querySelector('.animate-spin')).toBeInTheDocument();
+
+      testState.preferences = { ...testState.preferences, defaultPronunciationLocale: 'us' };
+      rerender(<LearningEngine {...props} />);
+
+      const phonetic = screen.getByText('/ˈdeɪli/');
+      expect(screen.queryByText('/ˈdeɪ.li/')).not.toBeInTheDocument();
+      if (type === 'round1' || type === 'round2') {
+        expect(phonetic.parentElement).toContainElement(replayButton);
+        expect(phonetic.parentElement).toHaveTextContent('daily');
+      } else {
+        expect(screen.queryByText('daily', { exact: true })).not.toBeInTheDocument();
+      }
+      expect(replayButton.querySelector('.animate-spin')).not.toBeInTheDocument();
+
+      fireEvent.click(replayButton);
+      await waitFor(() => expect(AudioMock).toHaveBeenLastCalledWith(word.audio_us_url));
+      expect(AudioMock).toHaveBeenCalledTimes(2);
+      expect(replayButton.querySelector('.animate-spin')).toBeInTheDocument();
+
+      act(() => instances[1]?.onended?.());
+      expect(replayButton.querySelector('.animate-spin')).not.toBeInTheDocument();
+    },
+  );
+
+  it.each(['round1', 'round2'] as const)('omits missing phonetics in %s', (type) => {
+    const word = makeWord({ phonetic: '', ipa_uk: '', ipa_us: '' });
+    render(<LearningEngine type={type} words={[word]} onComplete={vi.fn()} />);
+
+    const replayButton = screen.getByRole('button', { name: '播放发音' });
+    expect(replayButton.parentElement).toHaveTextContent(/^daily$/);
+  });
+
   it.each(['round3', 'review'] as const)('does not autoplay %s dictation when autoplay is off', (type) => {
     const { AudioMock } = installAudioMock();
 
@@ -502,6 +551,29 @@ describe('LearningEngine autoplay', () => {
     expect(screen.getByLabelText('当前词音标')).toHaveTextContent('/deili/');
   });
 
+  it('places replay beside the revealed dictation answer and respects the phonetic toggle', async () => {
+    render(<LearningEngine type="round3" words={[makeWord()]} onComplete={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: '隐藏 Round 3 音标' }));
+
+    expect(screen.getByRole('button', { name: '播放发音' })).toBeInTheDocument();
+    expect(screen.queryByText('daily', { exact: true })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('当前词音标')).not.toBeInTheDocument();
+
+    const input = screen.getByLabelText('拼写输入');
+    fireEvent.change(input, { target: { value: 'wrong' } });
+    fireEvent.submit(input.closest('form') as HTMLFormElement);
+
+    const answer = await screen.findByText('daily', { exact: true });
+    const replayButton = screen.getByRole('button', { name: '播放发音' });
+    expect(answer.parentElement).toContainElement(replayButton);
+    expect(screen.queryByLabelText('当前词音标')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '显示 Round 3 音标' }));
+    const phonetic = screen.getByLabelText('当前词音标');
+    expect(phonetic).toHaveTextContent('/deili/');
+    expect(answer.parentElement).toContainElement(phonetic);
+  });
+
   it('shows the current sense info and sentence translation in round 3 cloze dictation', () => {
     render(<LearningEngine type="round3" words={[makeWord()]} onComplete={vi.fn()} />);
 
@@ -637,90 +709,61 @@ describe('LearningEngine autoplay', () => {
     expect(screen.getByText('n. 烟雾')).toBeInTheDocument();
   });
 
-  it('renders round 2 as four-choice recall when distractors are complete', () => {
+  it('keeps round 2 as the reveal-and-judge recall card even when distractors exist', () => {
     render(<LearningEngine type="round2" words={[makeRound2ChoiceWord()]} onComplete={vi.fn()} />);
 
-    expect(screen.getAllByRole('button', { name: /Round2 选项/ })).toHaveLength(4);
-    expect(screen.queryByRole('button', { name: '展开释义' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: '继续下一个词' })).not.toBeInTheDocument();
-
-    const correctOption = screen.getByRole('button', { name: /n\. 敌人；仇敌/ });
-    expect(correctOption).toHaveTextContent('n. 敌人；仇敌');
-    expect(correctOption).not.toHaveTextContent('enemy');
+    expect(screen.queryAllByRole('button', { name: /Round2 选项/ })).toHaveLength(0);
     expect(screen.queryByText('rival')).not.toBeInTheDocument();
+    expect(screen.queryByText('n. 敌人；仇敌')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '展开释义' })).toBeInTheDocument();
   });
 
-  it('reveals round 2 choice answers and records a correct attempt', async () => {
-    render(<LearningEngine type="round2" words={[makeRound2ChoiceWord()]} onComplete={vi.fn()} />);
-
-    fireEvent.click(screen.getByRole('button', { name: /n\. 敌人；仇敌/ }));
-
-    await waitFor(() => expect(attemptBuffer.pushAttempt).toHaveBeenCalledTimes(1));
-    expect(attemptBuffer.pushAttempt).toHaveBeenCalledWith(
-      expect.objectContaining({
-        vocabularyItemId: 'enemy-id',
-        source: 'round2',
-        wasCorrect: true,
+  it('reveals the round 2 meaning and then continues to the next word', async () => {
+    const words = [
+      makeRound2ChoiceWord(),
+      makeWord({
+        id: 'second-id',
+        word: 'second',
+        pos_tags: ['adj'],
+        chinese_definition: '第二的',
+        senses: [
+          {
+            pos: 'adj',
+            meaning_zh: '第二的',
+            example_sentence: 'This is the second card.',
+            example_translation_zh: '这是第二张卡。',
+          },
+        ],
       }),
-    );
+    ];
 
-    const correctOption = screen.getByRole('button', { name: /n\. 敌人；仇敌：enemy/ });
-    expect(correctOption.className).toContain('text-[#15803D]');
-    expect(screen.getByText('n. 对手；竞争者：rival')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '继续下一个词' })).toBeInTheDocument();
-  });
+    render(<LearningEngine type="round2" words={words} onComplete={vi.fn()} />);
 
-  it('marks a wrong round 2 choice red while revealing the correct answer', async () => {
-    render(<LearningEngine type="round2" words={[makeRound2ChoiceWord()]} onComplete={vi.fn()} />);
-
-    fireEvent.click(screen.getByRole('button', { name: /n\. 对手；竞争者/ }));
-
-    await waitFor(() => expect(attemptBuffer.pushAttempt).toHaveBeenCalledTimes(1));
-    expect(attemptBuffer.pushAttempt).toHaveBeenCalledWith(
-      expect.objectContaining({
-        vocabularyItemId: 'enemy-id',
-        source: 'round2',
-        wasCorrect: false,
-      }),
-    );
-
-    expect(screen.getByRole('button', { name: /n\. 对手；竞争者：rival/ }).className).toContain('text-apple-red');
-    expect(screen.getByRole('button', { name: /n\. 敌人；仇敌：enemy/ }).className).toContain('text-[#15803D]');
-  });
-
-  it('requeues a wrong round 2 choice after four intervening words', async () => {
-    vi.spyOn(Math, 'random').mockReturnValue(0);
-    const firstWord = makeRound2ChoiceWord();
-    const remainingWords = makeWords(6);
-    const words = [firstWord, ...remainingWords];
-    const onSessionChange = vi.fn();
-
-    render(<LearningEngine type="round2" words={words} onComplete={vi.fn()} onSessionChange={onSessionChange} />);
-
-    fireEvent.click(screen.getByRole('button', { name: /n\. 对手；竞争者/ }));
-    await waitFor(() => expect(attemptBuffer.pushAttempt).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole('button', { name: '展开释义' }));
+    expect(screen.getByText(/敌人；仇敌/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '不认识' })).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '继续下一个词' }));
 
-    await waitFor(() =>
-      expect(onSessionChange).toHaveBeenLastCalledWith(
-        expect.objectContaining({
-          currentIndex: 1,
-          queueWordIds: [
-            firstWord.id,
-            remainingWords[0].id,
-            remainingWords[1].id,
-            remainingWords[2].id,
-            remainingWords[3].id,
-            firstWord.id,
-            remainingWords[4].id,
-            remainingWords[5].id,
-          ],
-        }),
-      ),
-    );
+    await waitFor(() => expect(screen.getAllByText('second').length).toBeGreaterThan(0));
   });
 
-  it('restores a persisted answer after remount without submitting it twice', async () => {
+  it('lets a focused 不认识 button handle Enter instead of passing the word', async () => {
+    const onSessionChange = vi.fn();
+    render(
+      <LearningEngine type="round2" words={makeWords(3)} onComplete={vi.fn()} onSessionChange={onSessionChange} />,
+    );
+
+    fireEvent.keyDown(window, { key: 'Enter' });
+    const unknownButton = screen.getByRole('button', { name: '不认识' });
+    unknownButton.focus();
+    expect(fireEvent.keyDown(unknownButton, { key: 'Enter' })).toBe(true);
+    fireEvent.click(unknownButton);
+
+    await waitFor(() => expect(markReviewWordUnknown).toHaveBeenCalledTimes(1));
+    expect(onSessionChange).not.toHaveBeenCalledWith(expect.objectContaining({ passedQueueIndices: [0] }));
+  });
+
+  it('restores a revealed round 2 card after remount', () => {
     const values = new Map<string, string>();
     vi.stubGlobal('localStorage', {
       getItem: (key: string) => values.get(key) ?? null,
@@ -744,79 +787,132 @@ describe('LearningEngine autoplay', () => {
       onComplete: vi.fn(),
     };
     const first = render(<LearningEngine {...props} />);
-    fireEvent.click(screen.getByRole('button', { name: /n\. 对手；竞争者/ }));
-    await waitFor(() => expect(attemptBuffer.pushAttempt).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole('button', { name: '展开释义' }));
     first.unmount();
     render(<LearningEngine {...props} />);
-    expect(screen.getByRole('button', { name: /n\. 对手；竞争者：rival/ }).className).toContain('text-apple-red');
     expect(screen.getByRole('button', { name: '继续下一个词' })).toBeInTheDocument();
-    expect(attemptBuffer.pushAttempt).toHaveBeenCalledTimes(1);
-  });
-
-  it('moves to the next round 2 word after a revealed choice is continued', async () => {
-    const words = [
-      makeRound2ChoiceWord(),
-      makeWord({
-        id: 'second-id',
-        word: 'second',
-        pos_tags: ['adj'],
-        chinese_definition: '第二的',
-        senses: [
-          {
-            pos: 'adj',
-            meaning_zh: '第二的',
-            example_sentence: 'This is the second card.',
-            example_translation_zh: '这是第二张卡。',
-          },
-        ],
-      }),
-    ];
-
-    render(<LearningEngine type="round2" words={words} onComplete={vi.fn()} />);
-
-    fireEvent.click(screen.getByRole('button', { name: /n\. 敌人；仇敌/ }));
-    fireEvent.click(screen.getByRole('button', { name: '继续下一个词' }));
-
-    await waitFor(() => expect(screen.getAllByText('second').length).toBeGreaterThan(0));
-  });
-
-  it('falls back to the original round 2 recall card when distractors are incomplete', () => {
-    render(
-      <LearningEngine
-        type="round2"
-        words={[
-          makeRound2ChoiceWord({
-            round2ChoiceDistractors: [
-              {
-                word: 'rival',
-                pos: 'n',
-                meaning_zh: '对手；竞争者',
-              },
-            ],
-          }),
-        ]}
-        onComplete={vi.fn()}
-      />,
-    );
-
-    expect(screen.queryAllByRole('button', { name: /Round2 选项/ })).toHaveLength(0);
-    expect(screen.getByRole('button', { name: '展开释义' })).toBeInTheDocument();
-  });
-
-  it('falls back to the original round 2 recall card when old word data omits distractors', () => {
-    const legacyWord = makeRound2ChoiceWord();
-    delete (legacyWord as Partial<Word>).round2ChoiceDistractors;
-
-    render(<LearningEngine type="round2" words={[legacyWord]} onComplete={vi.fn()} />);
-
-    expect(screen.queryAllByRole('button', { name: /Round2 选项/ })).toHaveLength(0);
-    expect(screen.getByRole('button', { name: '展开释义' })).toBeInTheDocument();
   });
 
   it('does not render the round 1 manual entry button', () => {
     render(<LearningEngine type="round1" words={makeWords(2)} onComplete={vi.fn()} />);
 
     expect(screen.queryByRole('button', { name: /\d+词(回忆|听写|完成本组)/ })).not.toBeInTheDocument();
+  });
+
+  it('replays pronunciation in the selected locale while the round 1 answer input is focused', async () => {
+    testState.preferences = { ...testState.preferences, defaultPronunciationLocale: 'us' };
+    const { AudioMock } = installAudioMock();
+    const word = makeWord();
+    render(<LearningEngine type="round1" words={[word]} onComplete={vi.fn()} />);
+
+    const input = screen.getByPlaceholderText('拼写');
+    fireEvent.change(input, { target: { value: 'dai' } });
+    expect(input).toHaveFocus();
+    expect(
+      fireEvent.keyDown(input, { code: 'Quote', key: '＇', metaKey: isMacStudyPlatform, ctrlKey: !isMacStudyPlatform }),
+    ).toBe(false);
+    await waitFor(() => expect(AudioMock).toHaveBeenCalledExactlyOnceWith(word.audio_us_url));
+    expect(input).toHaveValue('dai');
+  });
+
+  it('uses the first visible sense example and toggles its playback', async () => {
+    const word = makeWord();
+    const { AudioMock, instances } = installAudioMock();
+    vi.mocked(fetchExampleAudioUrl).mockResolvedValueOnce('/audio/daily-example.mp3');
+    render(
+      <LearningEngine
+        type="round1"
+        words={[
+          {
+            ...word,
+            senses: [{ ...word.senses[0], example_sentence: ' ' }, ...word.senses],
+          },
+        ]}
+        onComplete={vi.fn()}
+      />,
+    );
+
+    const input = screen.getByPlaceholderText('拼写');
+    const shortcut = { code: 'Semicolon', key: '；', metaKey: isMacStudyPlatform, ctrlKey: !isMacStudyPlatform };
+    expect(fireEvent.keyDown(input, shortcut)).toBe(false);
+    await waitFor(() => expect(AudioMock).toHaveBeenCalledExactlyOnceWith('/audio/daily-example.mp3'));
+    expect(fetchExampleAudioUrl).toHaveBeenCalledWith(word.senses[0].example_sentence, 'uk');
+    expect(screen.getByRole('button', { name: '停止例句英音' })).toBeInTheDocument();
+
+    expect(fireEvent.keyDown(input, shortcut)).toBe(false);
+    expect(instances[0].pause).toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: '播放例句英音' })).toBeInTheDocument();
+    expect(AudioMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['round3', 'review'] as const)('plays the same visible cloze sentence as the %s button', async (type) => {
+    const word = makeWord();
+    installAudioMock();
+    render(<LearningEngine type={type} words={[word]} onComplete={vi.fn()} />);
+
+    expect(screen.getByRole('button', { name: '播放完整例句' })).toBeEnabled();
+    expect(
+      fireEvent.keyDown(screen.getByLabelText('拼写输入'), {
+        code: 'Semicolon',
+        metaKey: isMacStudyPlatform,
+        ctrlKey: !isMacStudyPlatform,
+      }),
+    ).toBe(false);
+    await screen.findByRole('alert');
+    expect(fetchExampleAudioUrl).toHaveBeenCalledExactlyOnceWith(word.senses[0].example_sentence, 'uk');
+  });
+
+  it('skips the round 2 fallback example until its playback button is visible', async () => {
+    const word = makeWord();
+    installAudioMock();
+    render(<LearningEngine type="round2" words={[word]} onComplete={vi.fn()} />);
+
+    const shortcut = { code: 'Semicolon', metaKey: isMacStudyPlatform, ctrlKey: !isMacStudyPlatform };
+    expect(fireEvent.keyDown(window, shortcut)).toBe(true);
+    expect(fetchExampleAudioUrl).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: '展开释义' }));
+    expect(screen.getByRole('button', { name: '播放例句英音' })).toBeEnabled();
+    expect(fireEvent.keyDown(window, shortcut)).toBe(false);
+    await screen.findByRole('alert');
+    expect(fetchExampleAudioUrl).toHaveBeenCalledExactlyOnceWith(word.example_sentences[0], 'uk');
+  });
+
+  it('uses arrow navigation from an empty answer input and preserves the caret when it has text', async () => {
+    const words = makeWords(2);
+    render(<LearningEngine type="round1" words={words} onComplete={vi.fn()} />);
+    expect(fireEvent.keyDown(screen.getByPlaceholderText('拼写'), { code: 'ArrowLeft' })).toBe(true);
+    submitRound1Word(words[0].word);
+    await screen.findByText(words[1].word);
+
+    const input = screen.getByPlaceholderText('拼写');
+    expect(input).toHaveFocus();
+    fireEvent.change(input, { target: { value: 'wor' } });
+    expect(fireEvent.keyDown(input, { code: 'ArrowLeft' })).toBe(true);
+    expect(screen.queryByText('已通过')).not.toBeInTheDocument();
+
+    fireEvent.change(input, { target: { value: '' } });
+    expect(fireEvent.keyDown(input, { code: 'ArrowLeft' })).toBe(false);
+    expect(screen.getByText('已通过')).toBeInTheDocument();
+    expect(fireEvent.keyDown(window, { code: 'ArrowRight' })).toBe(false);
+    expect(screen.getByPlaceholderText('拼写')).toBeInTheDocument();
+  });
+
+  it('leaves study keys alone while a dialog is open', () => {
+    const { AudioMock } = installAudioMock();
+    render(
+      <>
+        <div role="dialog" aria-label="学习设置" />
+        <LearningEngine type="round2" words={[makeRound2ChoiceWord()]} onComplete={vi.fn()} />
+      </>,
+    );
+
+    expect(
+      fireEvent.keyDown(window, { code: 'Quote', metaKey: isMacStudyPlatform, ctrlKey: !isMacStudyPlatform }),
+    ).toBe(true);
+    expect(fireEvent.keyDown(window, { code: 'Digit1' })).toBe(true);
+    expect(AudioMock).not.toHaveBeenCalled();
+    expect(attemptBuffer.pushAttempt).not.toHaveBeenCalled();
   });
 
   it('waits for Enter before submitting an exact round 1 input', async () => {

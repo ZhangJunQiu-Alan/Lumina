@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useRef, useEffect, useEffectEvent, useCallback, useMemo } from 'react';
 import { motion } from 'motion/react';
 import { slideIn } from '../../lib/motion';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
@@ -19,10 +19,11 @@ import { cx } from '../shared/LearningUI';
 import { buildClozePrompt } from '../../lib/cloze';
 import { useLearningAudio } from './hooks/useLearningAudio';
 import { Round1View } from './views/Round1View';
-import { type Round2ChoiceOption, type Round2ChoiceSelection } from './views/Round2ChoiceView';
 import { DictationRecallView } from './views/DictationRecallView';
 import { Round2View } from './views/Round2View';
 import { ActionFeedbackToast, ReportIssueSheet, WordActionMenu } from './views/LearningOverlays';
+import { isMacStudyPlatform, matchStudyShortcut } from './studyShortcuts';
+import { StudyShortcutHint } from './views/StudyShortcutHelp';
 
 import { attemptBuffer } from '../../lib/attemptBuffer';
 import { readLocal, writeLocal } from '../../lib/durableStorage';
@@ -32,11 +33,13 @@ import { reportVocabularyIssue, type VocabularyIssueType } from '../../lib/vocab
 import {
   ActionFeedback,
   formatClozeWordInfo,
+  getRound1ExampleItems,
   getWrongAnswerRequeueIndex,
   hasRound1ContextContent,
   hasRound1MorphologyContent,
   hasRound1RelationsContent,
   isTextEditingTarget,
+  isTextInputTarget,
   SessionActionKind,
   stripDiacritics,
   trimDisplayText,
@@ -58,30 +61,6 @@ function areWordQueuesEqual(left: Word[], right: Word[]) {
 
 function areNumberArraysEqual(left: readonly number[] = [], right: readonly number[] = []) {
   return left.length === right.length && left.every((value, index) => value === right[index]);
-}
-
-function hashString(value: string) {
-  let hash = 2166136261;
-  for (let index = 0; index < value.length; index += 1) {
-    hash ^= value.charCodeAt(index);
-    hash = Math.imul(hash, 16777619);
-  }
-  return hash >>> 0;
-}
-
-function stableShuffle<T>(items: T[], seed: string) {
-  return items
-    .map((item, index) => ({
-      item,
-      index,
-      score: hashString(`${seed}:${index}`),
-    }))
-    .sort((left, right) => left.score - right.score || left.index - right.index)
-    .map(({ item }) => item);
-}
-
-function getRound2ChoiceDistractors(word: Word | null | undefined) {
-  return Array.isArray(word?.round2ChoiceDistractors) ? word.round2ChoiceDistractors : [];
 }
 
 function isWordQueuePrefix(prefix: Word[], full: Word[]) {
@@ -286,7 +265,6 @@ export const LearningEngine = ({
   const [reportIssueType, setReportIssueType] = useState<VocabularyIssueType>('definition');
   const [reportNote, setReportNote] = useState('');
   const [dictationPhoneticVisible, setDictationPhoneticVisible] = useState(true);
-  const [round2ChoiceSelection, setRound2ChoiceSelection] = useState<Round2ChoiceSelection | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const mobileActionMenuRef = useRef<HTMLDivElement | null>(null);
   const desktopActionMenuRef = useRef<HTMLDivElement | null>(null);
@@ -330,7 +308,6 @@ export const LearningEngine = ({
   const currentWord = queue[currentIndex];
   const {
     audioLocale,
-    setAudioLocale,
     activePronunciationLocale,
     activeExampleKey,
     audioError,
@@ -349,11 +326,11 @@ export const LearningEngine = ({
   useEffect(() => {
     if (!inputDraftKey || inputDraftKey !== hydratedDraftKey) return;
     try {
-      writeLocal(inputDraftKey, { input: inputValue, showAnswer, choice: round2ChoiceSelection });
+      writeLocal(inputDraftKey, { input: inputValue, showAnswer });
     } catch (error) {
       setSubmitError((error as Error).message);
     }
-  }, [hydratedDraftKey, inputDraftKey, inputValue, round2ChoiceSelection, showAnswer]);
+  }, [hydratedDraftKey, inputDraftKey, inputValue, showAnswer]);
   const viewedWord = queue[viewIndex] ?? currentWord;
   const isViewingHistory = viewIndex !== currentIndex;
   if (viewIndex !== prevViewIndex) {
@@ -388,32 +365,6 @@ export const LearningEngine = ({
   );
   const viewedClozeSentenceAudioKey =
     viewedClozePrompt && viewedWord ? `${viewedWord.id}:${viewIndex}:cloze-sentence` : '';
-  const round2ChoiceOptions = useMemo<Round2ChoiceOption[]>(() => {
-    const distractors = getRound2ChoiceDistractors(viewedWord);
-    if (type !== 'round2' || !viewedWord || distractors.length !== 3) return [];
-
-    const primarySense = viewedWord.senses[0];
-    const correctOption: Round2ChoiceOption = {
-      id: 'correct',
-      word: viewedWord.word,
-      pos: primarySense?.pos || viewedWord.pos_tags[0] || '',
-      meaningZh: primarySense?.meaning_zh || viewedWord.chinese_definition,
-      isCorrect: true,
-    };
-    const distractorOptions: Round2ChoiceOption[] = distractors.map((item, index) => ({
-      id: `distractor-${index}`,
-      word: item.word,
-      pos: item.pos,
-      meaningZh: item.meaning_zh,
-      isCorrect: false,
-    }));
-
-    return stableShuffle([correctOption, ...distractorOptions], `${viewedWord.id}:${viewedWord.word}:round2-choice`);
-  }, [type, viewedWord]);
-  const hasRound2ChoiceOptions = round2ChoiceOptions.length === 4;
-  const activeRound2ChoiceSelection =
-    round2ChoiceSelection && round2ChoiceSelection.wordId === viewedWord.id ? round2ChoiceSelection : null;
-  const isRound2ChoiceRevealed = hasRound2ChoiceOptions && (isViewingHistory || Boolean(activeRound2ChoiceSelection));
   const expectedInput = (clozePrompt ? clozePrompt.expectedForm : (currentWord?.word ?? '')).trim().toLowerCase();
   const viewedExpectedInput = viewedClozePrompt
     ? viewedClozePrompt.expectedForm.trim().toLowerCase()
@@ -462,7 +413,6 @@ export const LearningEngine = ({
     setReportTargetWord(null);
     setReportIssueType('definition');
     setReportNote('');
-    setRound2ChoiceSelection(null);
     round1CompletionInFlightRef.current = false;
     round3AutoSubmitKeyRef.current = null;
     round1SubmittedInputKeyRef.current = null;
@@ -494,17 +444,10 @@ export const LearningEngine = ({
   );
 
   useEffect(() => {
-    setRound2ChoiceSelection(null);
-  }, [currentWord?.id, type]);
-
-  useEffect(() => {
     if (!inputDraftKey) return;
-    const draft = readLocal<{ input: string; showAnswer: boolean; choice: Round2ChoiceSelection | null }>(
-      inputDraftKey,
-    );
+    const draft = readLocal<{ input: string; showAnswer: boolean }>(inputDraftKey);
     setInputValue(typeof draft?.input === 'string' ? draft.input : '');
     setShowAnswer(draft?.showAnswer === true);
-    setRound2ChoiceSelection(draft?.choice ?? null);
     setHydratedDraftKey(inputDraftKey);
   }, [inputDraftKey]);
 
@@ -657,7 +600,6 @@ export const LearningEngine = ({
     setShowAnswer(false);
     setSubmitError('');
     setRound1WaitingForMoreWords(false);
-    setRound2ChoiceSelection(null);
   }, [currentIndex, currentWord?.id, queue.length, round1ConfirmedWordIds, round1WaitingForMoreWords, type]);
 
   useEffect(() => {
@@ -713,7 +655,6 @@ export const LearningEngine = ({
     clearAnswerRevealTimeout();
     stopPlayback();
     round3AutoSubmitKeyRef.current = null;
-    setRound2ChoiceSelection(null);
     if (currentIndexRef.current < queueRef.current.length - 1) {
       const nextIndex = currentIndexRef.current + 1;
       currentIndexRef.current = nextIndex;
@@ -761,7 +702,7 @@ export const LearningEngine = ({
     return [...indices].sort((left, right) => left - right);
   }, [currentIndex, currentWord, passedQueueIndicesArray, queue, type]);
   const currentNavigationSlot = navigableQueueIndices.indexOf(viewIndex);
-  const isCardNavigationLocked = showAnswer || isSubmittingAttempt || Boolean(activeRound2ChoiceSelection);
+  const isCardNavigationLocked = showAnswer || isSubmittingAttempt;
   const canNavigateLeft = !isCardNavigationLocked && currentNavigationSlot > 0;
   const canNavigateRight =
     !isCardNavigationLocked && currentNavigationSlot >= 0 && currentNavigationSlot < navigableQueueIndices.length - 1;
@@ -866,7 +807,6 @@ export const LearningEngine = ({
         setLastWrongInput(null);
         setShowAnswer(false);
         setSubmitError('');
-        setRound2ChoiceSelection(null);
         const nextPassedQueueIndices = new Set<number>();
         passedQueueIndicesRef.current = nextPassedQueueIndices;
         setPassedQueueIndices(nextPassedQueueIndices);
@@ -903,7 +843,6 @@ export const LearningEngine = ({
       setLastWrongInput(null);
       setShowAnswer(false);
       setSubmitError('');
-      setRound2ChoiceSelection(null);
       const nextPassedQueueIndices = new Set<number>();
       for (const index of passedQueueIndicesRef.current) {
         const mappedIndex = indexMap.get(index);
@@ -1170,18 +1109,7 @@ export const LearningEngine = ({
   );
 
   const handleRound3PrimaryAction = useCallback(() => {
-    if (isViewingHistory) return;
-
-    if (type === 'round2' && getRound2ChoiceDistractors(currentWord).length === 3) {
-      if (!activeRound2ChoiceSelection) return;
-      if (activeRound2ChoiceSelection.wasCorrect) {
-        markCurrentQueueIndexPassed();
-      } else {
-        requeueCurrentWord();
-      }
-      nextWord();
-      return;
-    }
+    if (isViewingHistory || isSubmittingAttempt) return;
 
     if (!showAnswer) {
       setSubmitError('');
@@ -1191,16 +1119,7 @@ export const LearningEngine = ({
 
     markCurrentQueueIndexPassed();
     nextWord();
-  }, [
-    activeRound2ChoiceSelection,
-    currentWord,
-    isViewingHistory,
-    markCurrentQueueIndexPassed,
-    nextWord,
-    requeueCurrentWord,
-    showAnswer,
-    type,
-  ]);
+  }, [isSubmittingAttempt, isViewingHistory, markCurrentQueueIndexPassed, nextWord, showAnswer]);
 
   const handleRound3Unknown = useCallback(async () => {
     if (isViewingHistory || !showAnswer || isSubmittingAttempt) return;
@@ -1230,26 +1149,6 @@ export const LearningEngine = ({
     requeueCurrentWord,
     showAnswer,
   ]);
-
-  const handleRound2ChoiceSelect = useCallback(
-    (option: Round2ChoiceOption) => {
-      if (isViewingHistory || isSubmittingAttempt || !currentWord || activeRound2ChoiceSelection) return;
-
-      setSubmitError('');
-      setRound2ChoiceSelection({
-        wordId: currentWord.id,
-        optionId: option.id,
-        wasCorrect: option.isCorrect,
-      });
-      void persistAttempt(option.isCorrect).then((saved) => {
-        if (!saved) {
-          setSubmitError('答案未能保存，请检查存储空间后重试。');
-          setRound2ChoiceSelection(null);
-        }
-      });
-    },
-    [activeRound2ChoiceSelection, currentWord, isSubmittingAttempt, isViewingHistory, persistAttempt],
-  );
 
   const validateCurrentInput = useCallback(
     async (rawInput = inputValue) => {
@@ -1428,7 +1327,14 @@ export const LearningEngine = ({
     if (!isRecallRound) return;
 
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Enter' || event.repeat) return;
+      if (event.key !== 'Enter' || event.repeat || event.isComposing || event.defaultPrevented) return;
+      // A focused control (e.g. 不认识) handles Enter natively; a modal owns its own Enter.
+      if (
+        event.target instanceof Element &&
+        event.target.closest('button, a, input, textarea, select, [role="dialog"]')
+      )
+        return;
+      if (document.querySelector('[role="dialog"]')) return;
       event.preventDefault();
       handleRound3PrimaryAction();
     };
@@ -1437,28 +1343,69 @@ export const LearningEngine = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [handleRound3PrimaryAction, isRecallRound]);
 
+  const shouldShowRound3Answer = isViewingHistory || showAnswer;
+  const round3ExampleSentence = viewedWord?.example_sentences[0] ?? '';
+  const round3ExampleKey = `${viewedWord?.id}:${viewIndex}:round3-example-0`;
+  const handleReplayPronunciation = () => {
+    if (viewedWord) void playAudioSequence(viewedWord, audioLocale, 1, 0);
+  };
+
+  const handleStudyShortcut = useEffectEvent((event: KeyboardEvent) => {
+    if (!viewedWord || event.defaultPrevented) return;
+
+    const target = event.target instanceof Element ? event.target : document.activeElement;
+    const shortcut = matchStudyShortcut(event, {
+      isMac: isMacStudyPlatform,
+      isTyping: isTextEditingTarget(target),
+      inputIsEmpty: isTextInputTarget(target) && target.value === '',
+    });
+    if (
+      !shortcut ||
+      shortcut === 'settings' ||
+      shortcut === 'help' ||
+      isReportSheetOpen ||
+      document.querySelector('[role="dialog"]')
+    ) {
+      return;
+    }
+
+    switch (shortcut) {
+      case 'replay':
+        handleReplayPronunciation();
+        break;
+      case 'example': {
+        if (!canPlayExampleAudio) return;
+        if (type === 'round1') {
+          const example = getRound1ExampleItems(viewedWord)[0];
+          if (!example) return;
+          void playExampleSentence(example.sentence, example.key);
+        } else if (isRecallRound && shouldShowRound3Answer && round3ExampleSentence) {
+          void playExampleSentence(round3ExampleSentence, round3ExampleKey);
+        } else if (viewedClozePrompt && viewedClozeFullSentence && viewedClozeSentenceAudioKey) {
+          void playExampleSentence(viewedClozeFullSentence, viewedClozeSentenceAudioKey);
+        } else {
+          return;
+        }
+        break;
+      }
+      case 'prev':
+        if (!canNavigateLeft) return;
+        navigateCard('previous');
+        break;
+      case 'next':
+        if (!canNavigateRight) return;
+        navigateCard('next');
+        break;
+    }
+    event.preventDefault();
+  });
+
   useEffect(() => {
     if (type === 'article') return;
-
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.repeat || (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight')) return;
-      if (type === 'round1' && isTextEditingTarget(event.target)) return;
-
-      if (event.key === 'ArrowLeft' && canNavigateLeft) {
-        event.preventDefault();
-        navigateCard('previous');
-        return;
-      }
-
-      if (event.key === 'ArrowRight' && canNavigateRight) {
-        event.preventDefault();
-        navigateCard('next');
-      }
-    };
-
+    const handleKeyDown = (event: KeyboardEvent) => handleStudyShortcut(event);
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [canNavigateLeft, canNavigateRight, navigateCard, type]);
+  }, [type]);
 
   const handleInput = (e: React.ChangeEvent<HTMLInputElement>) => {
     const val = e.target.value;
@@ -1529,7 +1476,7 @@ export const LearningEngine = ({
   const hasRound1InfoCards = showRound1MorphologyCard || showRound1RelationsCard || showRound1ContextCard;
   const displayedPhonetic = getWordPhonetic(viewedWord, audioLocale);
   const canToggleDictationPhonetic = isDictationRound && Boolean(viewedClozePrompt) && Boolean(displayedPhonetic);
-  const displayedClozePhonetic = isDictationRound && !dictationPhoneticVisible ? undefined : displayedPhonetic;
+  const isPronunciationPlaying = activePronunciationLocale === audioLocale;
   const inputContainerStyle: React.CSSProperties | undefined = inputIsCorrect
     ? {
         borderColor: 'rgba(34, 197, 94, 0.72)',
@@ -1612,9 +1559,6 @@ export const LearningEngine = ({
       <ChevronRight className="h-5 w-5" strokeWidth={2.8} />
     </button>
   );
-  const shouldShowRound3Answer = isViewingHistory || showAnswer;
-  const round3ExampleSentence = viewedWord.example_sentences[0] ?? '';
-  const round3ExampleKey = `${viewedWord.id}:${viewIndex}:round3-example-0`;
   if (type === 'round2') {
     return (
       <Round2View
@@ -1622,23 +1566,15 @@ export const LearningEngine = ({
         viewIndex={viewIndex}
         cardDirection={cardDirection}
         audioLocale={audioLocale}
-        activePronunciationLocale={activePronunciationLocale}
+        isPronunciationPlaying={isPronunciationPlaying}
         displayedPhonetic={displayedPhonetic}
-        onPlayAudio={(loc) => {
-          setAudioLocale(loc);
-          void playAudioSequence(viewedWord, loc, 1, 0);
-        }}
+        onPlayAudio={handleReplayPronunciation}
         canPlayExampleAudio={canPlayExampleAudio}
         activeExampleKey={activeExampleKey}
         onPlayExampleSentence={(sentence, key) => {
           void playExampleSentence(sentence, key);
         }}
-        hasRound2ChoiceOptions={hasRound2ChoiceOptions}
-        round2ChoiceOptions={round2ChoiceOptions}
-        activeRound2ChoiceSelection={activeRound2ChoiceSelection}
-        isRound2ChoiceRevealed={isRound2ChoiceRevealed}
         isViewingHistory={isViewingHistory}
-        onSelectRound2Choice={handleRound2ChoiceSelect}
         shouldShowRound3Answer={shouldShowRound3Answer}
         round3ExampleSentence={round3ExampleSentence}
         round3ExampleKey={round3ExampleKey}
@@ -1718,6 +1654,7 @@ export const LearningEngine = ({
         queueLength={progressQueueLength}
         sessionLeadingAction={sessionLeadingAction}
         sessionActions={sessionActions}
+        footer={<StudyShortcutHint primaryActionLabel="提交" />}
         main={
           <div className="grid h-full min-h-0 grid-cols-[minmax(0,1fr)] items-stretch gap-2 sm:grid-cols-[3.5rem_minmax(0,1fr)_3.5rem] sm:gap-3">
             <div className="hidden items-center sm:flex">{leftNavigationButton}</div>
@@ -1751,11 +1688,8 @@ export const LearningEngine = ({
                   viewedWord={viewedWord}
                   displayedPhonetic={displayedPhonetic}
                   audioLocale={audioLocale}
-                  activePronunciationLocale={activePronunciationLocale}
-                  onPlayAudio={(locale) => {
-                    setAudioLocale(locale);
-                    void playAudioSequence(viewedWord, locale, 1, 0);
-                  }}
+                  isPronunciationPlaying={isPronunciationPlaying}
+                  onPlayAudio={handleReplayPronunciation}
                   lookupTargetWords={lookupTargetWords}
                   openPopover={openPopover}
                   round1MemoryTip={round1MemoryTip}
@@ -1785,18 +1719,15 @@ export const LearningEngine = ({
                   viewedClozeSentenceAudioKey={viewedClozeSentenceAudioKey}
                   viewedClozeWordInfoText={viewedClozeWordInfoText}
                   displayedInputValue={displayedInputValue}
-                  displayedClozePhonetic={displayedClozePhonetic}
+                  displayedPhonetic={displayedPhonetic}
                   viewedExpectedInput={viewedExpectedInput}
                   lookupTargetWords={lookupTargetWords}
                   openPopover={openPopover}
                   canPlayExampleAudio={canPlayExampleAudio}
                   activeExampleKey={activeExampleKey}
                   audioLocale={audioLocale}
-                  activePronunciationLocale={activePronunciationLocale}
-                  onPlayAudioLocale={(loc) => {
-                    setAudioLocale(loc);
-                    void playAudioSequence(viewedWord, loc, 1, 0);
-                  }}
+                  isPronunciationPlaying={isPronunciationPlaying}
+                  onPlayAudio={handleReplayPronunciation}
                   onPlayExampleSentence={(sentence, key) => {
                     void playExampleSentence(sentence, key);
                   }}

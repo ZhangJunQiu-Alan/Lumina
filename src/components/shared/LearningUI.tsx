@@ -1,6 +1,7 @@
 import React from 'react';
 import { Loader2, Sparkles, Volume2 } from 'lucide-react';
-import { PronunciationLocale, RoundType, Word } from '../../types';
+import { RoundType, Word } from '../../types';
+import { studyModLabel } from '../learning/studyShortcuts';
 
 export function cx(...classes: Array<string | false | null | undefined>) {
   return classes.filter(Boolean).join(' ');
@@ -179,54 +180,20 @@ export const SessionProgress = ({
   );
 };
 
-export const PronunciationControls = ({
-  phonetic,
-  audioLocale,
-  activePronunciationLocale,
-  onPlay,
-  size = 'default',
-}: {
-  phonetic: string;
-  audioLocale: 'uk' | 'us';
-  activePronunciationLocale: PronunciationLocale | null;
-  onPlay: (locale: 'uk' | 'us') => void;
-  size?: 'default' | 'small';
-}) => (
-  <div className="flex flex-wrap items-center gap-2 sm:gap-3">
-    <span
-      className={cx(
-        'rounded-xl sm:rounded-2xl bg-apple-blue font-black tracking-tight text-white shadow-[0_12px_30px_rgba(14,143,136,0.16)]',
-        size === 'small'
-          ? 'px-2.5 py-1 sm:px-3.5 sm:py-1.5 text-[12px] sm:text-[13px]'
-          : 'px-3 py-1.5 sm:px-4 sm:py-2 text-base sm:text-lg',
-      )}
-    >
-      {phonetic || '暂无音标'}
-    </span>
-    {(['uk', 'us'] as const).map((loc) => (
-      <button
-        key={loc}
-        type="button"
-        onClick={() => onPlay(loc)}
-        className={cx(
-          'flex items-center gap-1.5 rounded-xl sm:rounded-2xl font-black tracking-wide transition-all',
-          size === 'small'
-            ? 'px-2 py-1 sm:px-2.5 sm:py-1.5 text-[7px] sm:text-[9px]'
-            : 'px-2.5 py-1.5 sm:px-3 sm:py-2 text-[10px] sm:text-xs',
-          audioLocale === loc
-            ? 'bg-apple-blue text-white shadow-[0_10px_24px_rgba(14,143,136,0.14)]'
-            : 'bg-apple-blue/10 text-apple-blue hover:bg-apple-blue/15',
-        )}
-      >
-        {activePronunciationLocale === loc ? (
-          <Loader2
-            className={cx('animate-spin', size === 'small' ? 'h-2.5 w-2.5 sm:h-3 sm:w-3' : 'h-3 w-3 sm:h-3.5 sm:w-3.5')}
-          />
-        ) : (
-          <Volume2 className={size === 'small' ? 'h-2.5 w-2.5 sm:h-3 sm:w-3' : 'h-3 w-3 sm:h-3.5 sm:w-3.5'} />
-        )}
-        {loc.toUpperCase()}
-      </button>
-    ))}
-  </div>
+export const PronunciationReplayButton = ({ isPlaying, onPlay }: { isPlaying: boolean; onPlay: () => void }) => (
+  <button
+    type="button"
+    aria-label="播放发音"
+    title={`播放发音 (${studyModLabel}')`}
+    onClick={onPlay}
+    className="inline-flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full border border-black/10 bg-white/80 text-text-secondary transition-colors hover:bg-white hover:text-text-primary"
+  >
+    {isPlaying ? (
+      <span className="animate-spin" aria-hidden="true">
+        <Loader2 className="h-4 w-4" />
+      </span>
+    ) : (
+      <Volume2 className="h-4 w-4" aria-hidden="true" />
+    )}
+  </button>
 );

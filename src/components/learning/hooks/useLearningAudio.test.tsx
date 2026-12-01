@@ -4,8 +4,9 @@ import { LEARNING_PREFERENCES_DEFAULTS } from '../../../../shared/learningPrefer
 import { useLearningAudio } from './useLearningAudio';
 
 const state = vi.hoisted(() => ({ example: vi.fn(), word: vi.fn(), speak: vi.fn() }));
+let preferences = LEARNING_PREFERENCES_DEFAULTS;
 vi.mock('../../../contexts/LearningPreferencesContext', () => ({
-  useLearningPreferences: () => ({ preferences: LEARNING_PREFERENCES_DEFAULTS }),
+  useLearningPreferences: () => ({ preferences }),
 }));
 vi.mock('../../../lib/exampleAudio', () => ({ fetchExampleAudioUrl: state.example }));
 vi.mock('../../../lib/wordAudio', () => ({ fetchWordAudioUrl: state.word, primeWordAudioUrl: vi.fn() }));
@@ -23,6 +24,7 @@ class MockAudio {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  preferences = LEARNING_PREFERENCES_DEFAULTS;
   MockAudio.instances = [];
   state.example.mockResolvedValue('/sentence.mp3');
   state.word.mockResolvedValue(null);
@@ -35,6 +37,23 @@ afterEach(() => {
 });
 
 describe('server audio only', () => {
+  it('uses the new preference locale on the first render after it changes', () => {
+    const renderedLocale = vi.fn();
+    const { result, rerender } = renderHook(() => {
+      const audio = useLearningAudio();
+      renderedLocale(audio.audioLocale);
+      return audio;
+    });
+    expect(result.current.audioLocale).toBe('uk');
+
+    preferences = { ...preferences, defaultPronunciationLocale: 'us' };
+    renderedLocale.mockClear();
+    rerender();
+
+    expect(renderedLocale).toHaveBeenNthCalledWith(1, 'us');
+    expect(result.current.audioLocale).toBe('us');
+  });
+
   it('plays sentence audio at the selected speed and settles when finished', async () => {
     const { result } = renderHook(() => useLearningAudio());
     let playback!: Promise<void>;

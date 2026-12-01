@@ -1,11 +1,10 @@
 import React from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { shake, spring } from '../../../lib/motion';
-import { Loader2, Volume2 } from 'lucide-react';
 import type { Word, PronunciationLocale, RoundType } from '../../../types';
 import type { ClozePrompt } from '../../../lib/cloze';
 import type { WordClickHandler } from '../../shared/ClickableText';
-import { cx } from '../../shared/LearningUI';
+import { cx, PronunciationReplayButton } from '../../shared/LearningUI';
 import { AnswerFeedbackCard } from '../Round1Cards';
 import { Round2ClozePrompt } from '../Round2ClozePrompt';
 
@@ -19,15 +18,15 @@ export interface DictationRecallViewProps {
   viewedClozeSentenceAudioKey?: string;
   viewedClozeWordInfoText?: string | null;
   displayedInputValue: string;
-  displayedClozePhonetic?: string;
+  displayedPhonetic: string;
   viewedExpectedInput: string;
   lookupTargetWords: ReadonlySet<string>;
   openPopover: WordClickHandler;
   canPlayExampleAudio: boolean;
   activeExampleKey: string | null;
   audioLocale: PronunciationLocale;
-  activePronunciationLocale: PronunciationLocale | null;
-  onPlayAudioLocale: (locale: PronunciationLocale) => void;
+  isPronunciationPlaying: boolean;
+  onPlayAudio: () => void;
   onPlayExampleSentence: (sentence: string, key: string) => void;
   primaryPos: string;
   isViewingHistory: boolean;
@@ -57,15 +56,15 @@ export const DictationRecallView: React.FC<DictationRecallViewProps> = ({
   viewedClozeSentenceAudioKey,
   viewedClozeWordInfoText,
   displayedInputValue,
-  displayedClozePhonetic,
+  displayedPhonetic,
   viewedExpectedInput,
   lookupTargetWords,
   openPopover,
   canPlayExampleAudio,
   activeExampleKey,
   audioLocale,
-  activePronunciationLocale,
-  onPlayAudioLocale,
+  isPronunciationPlaying,
+  onPlayAudio,
   onPlayExampleSentence,
   primaryPos,
   isViewingHistory,
@@ -127,34 +126,9 @@ export const DictationRecallView: React.FC<DictationRecallViewProps> = ({
     </button>
   ) : null;
 
-  const replayControls = (
-    <div className="mx-auto mb-8 flex flex-wrap items-center justify-center gap-2.5">
-      {(['uk', 'us'] as const).map((loc) => (
-        <button
-          key={`${type}-replay-${loc}`}
-          type="button"
-          onClick={() => onPlayAudioLocale(loc)}
-          className={cx(
-            'flex items-center gap-2 rounded-full px-3.5 py-2 text-xs font-black tracking-[0.14em] transition-all',
-            audioLocale === loc
-              ? type === 'round3'
-                ? 'bg-[#2563eb] text-white shadow-[0_12px_24px_rgba(37,99,235,0.18)]'
-                : 'bg-apple-blue text-white shadow-[0_12px_24px_rgba(25,200,185,0.18)]'
-              : type === 'round3'
-                ? 'bg-[#eaf2ff] text-[#2563eb] hover:bg-[#dbeafe]'
-                : 'bg-apple-blue/10 text-apple-blue hover:bg-apple-blue/15',
-          )}
-        >
-          {activePronunciationLocale === loc ? (
-            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-          ) : (
-            <Volume2 className="h-3.5 w-3.5" />
-          )}
-          再听 {loc.toUpperCase()}
-        </button>
-      ))}
-    </div>
-  );
+  const isAnswerVisible = isViewingHistory || showAnswer;
+  const answerPhonetic = !viewedClozePrompt || dictationPhoneticVisible ? displayedPhonetic : undefined;
+  const replayButton = <PronunciationReplayButton isPlaying={isPronunciationPlaying} onPlay={onPlayAudio} />;
 
   return (
     <div
@@ -168,13 +142,13 @@ export const DictationRecallView: React.FC<DictationRecallViewProps> = ({
       {dictationPhoneticToggle}
       <div className={cx(contentAreaClassName, 'py-8')}>
         <div className="flex min-h-full flex-col justify-center text-center">
-          {replayControls}
+          {!isAnswerVisible && <div className="mx-auto mb-8 flex justify-center">{replayButton}</div>}
           <motion.div animate={!isViewingHistory && showAnswer && isWrong ? shake : { x: 0 }}>
             {viewedClozePrompt ? (
               <Round2ClozePrompt
                 prompt={viewedClozePrompt}
                 inputValue={displayedInputValue}
-                phonetic={displayedClozePhonetic}
+                phonetic={isAnswerVisible ? undefined : answerPhonetic}
                 targetWords={lookupTargetWords}
                 onWordClick={openPopover}
                 canPlaySentenceAudio={canPlayExampleAudio && Boolean(viewedClozeFullSentence)}
@@ -223,7 +197,12 @@ export const DictationRecallView: React.FC<DictationRecallViewProps> = ({
 
           <div className="mt-6 space-y-3">
             {isViewingHistory ? (
-              <AnswerFeedbackCard word={viewedWord} clozePrompt={viewedClozePrompt} />
+              <AnswerFeedbackCard
+                word={viewedWord}
+                clozePrompt={viewedClozePrompt}
+                phonetic={answerPhonetic}
+                replayButton={replayButton}
+              />
             ) : (
               <>
                 <AnimatePresence>
@@ -233,6 +212,8 @@ export const DictationRecallView: React.FC<DictationRecallViewProps> = ({
                       clozePrompt={clozePrompt}
                       isWrong={isWrong}
                       wrongInput={lastWrongInput}
+                      phonetic={answerPhonetic}
+                      replayButton={replayButton}
                     />
                   )}
                 </AnimatePresence>
