@@ -78,6 +78,8 @@ function setSession(session: Session | null, event: AuthEvent) {
 function normalizeSession(session: Session): Session {
   return {
     ...session,
+    expires_at:
+      session.expires_at ?? (session.expires_in ? Math.floor(Date.now() / 1000) + session.expires_in : undefined),
     token_type: session.token_type ?? 'bearer',
     refresh_token: session.refresh_token ?? '',
   };
@@ -100,14 +102,33 @@ async function authFetch(path: string, init: RequestInit = {}) {
   return payload;
 }
 
+function isSessionExpiring(session: Session | null) {
+  return Boolean(session?.expires_at && session.expires_at <= Date.now() / 1000 + 60);
+}
+
+const REFRESH_RETRY_COOLDOWN_MS = 15000;
+let lastFailedRefreshAt = 0;
+
+// The stored access token outlives its 1h expiry across page loads; sending it as-is makes
+// every early REST read fail with 401 until something else happens to refresh the session.
+async function resolveRestAccessToken() {
+  if (isSessionExpiring(currentSession) && Date.now() - lastFailedRefreshAt >= REFRESH_RETRY_COOLDOWN_MS) {
+    await supabase.auth.getSession();
+    // Refresh outage: don't hit the auth endpoint again for every request in the next burst.
+    lastFailedRefreshAt = isSessionExpiring(currentSession) ? Date.now() : 0;
+  }
+  return currentSession?.access_token ?? '';
+}
+
 function createRestClient() {
-  const token = currentSession?.access_token ?? '';
   return new PostgrestClient(resolveRestUrl(), {
-    fetch: (input, init) => fetch(input, { ...init, signal: init?.signal ?? AbortSignal.timeout(20000) }),
-    headers: {
-      ...(configuredSupabasePublishableKey ? { apikey: configuredSupabasePublishableKey } : {}),
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    fetch: async (input, init) => {
+      const token = await resolveRestAccessToken();
+      const headers = new Headers(init?.headers);
+      if (token) headers.set('Authorization', `Bearer ${token}`);
+      return fetch(input, { ...init, headers, signal: init?.signal ?? AbortSignal.timeout(20000) });
     },
+    headers: configuredSupabasePublishableKey ? { apikey: configuredSupabasePublishableKey } : {},
   });
 }
 
@@ -157,6 +178,15 @@ export const supabase = {
       if (!stored) {
         currentSession = null;
         return { data: { session: null }, error: null };
+      }
+
+      // Another tab already rotated this account's token; adopt it instead of discarding it below.
+      if (
+        currentSession &&
+        currentSession.access_token !== stored.access_token &&
+        currentSession.user?.id === stored.user.id
+      ) {
+        setSession(stored, 'TOKEN_REFRESHED');
       }
 
       if (

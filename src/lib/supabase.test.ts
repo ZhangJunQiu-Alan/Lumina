@@ -61,6 +61,81 @@ describe('session recovery', () => {
     expect((await supabase.auth.getSession()).data.session?.access_token).toBe('renewed');
     expect(fetcher.mock.calls[0][0]).toContain('grant_type=refresh_token');
   });
+  it('refreshes an expired stored session before the first REST request', async () => {
+    map.set(storageKey, JSON.stringify({ ...session(), access_token: 'stale', expires_at: Date.now() / 1000 - 10 }));
+    vi.stubEnv('VITE_SUPABASE_URL', 'https://test.supabase.co');
+    const fetcher = vi
+      .fn()
+      .mockImplementation(async (input: string) =>
+        input.includes('grant_type=refresh_token')
+          ? new Response(JSON.stringify({ ...session(), access_token: 'renewed' }))
+          : new Response('[]', { headers: { 'Content-Type': 'application/json' } }),
+      );
+    vi.stubGlobal('fetch', fetcher);
+    const { supabase } = await import('./supabase');
+    const { error } = await supabase.from('user_settings').select('user_id');
+    expect(error).toBeNull();
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    const [restUrl, restInit] = fetcher.mock.calls[1] as [string, RequestInit];
+    expect(restUrl).toContain('/rest/v1/user_settings');
+    expect(new Headers(restInit.headers).get('Authorization')).toBe('Bearer renewed');
+  });
+  it('sends a still-valid session token without an extra auth round trip', async () => {
+    vi.stubEnv('VITE_SUPABASE_URL', 'https://test.supabase.co');
+    const fetcher = vi.fn().mockResolvedValue(new Response('[]', { headers: { 'Content-Type': 'application/json' } }));
+    vi.stubGlobal('fetch', fetcher);
+    const { supabase } = await import('./supabase');
+    await supabase.from('user_settings').select('user_id');
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(new Headers((fetcher.mock.calls[0] as [string, RequestInit])[1].headers).get('Authorization')).toBe(
+      'Bearer test-token',
+    );
+  });
+  it('adopts a token another tab already refreshed instead of sending the expired one', async () => {
+    map.set(storageKey, JSON.stringify({ ...session(), access_token: 'stale', expires_at: Date.now() / 1000 - 10 }));
+    vi.stubEnv('VITE_SUPABASE_URL', 'https://test.supabase.co');
+    const fetcher = vi.fn().mockResolvedValue(new Response('[]', { headers: { 'Content-Type': 'application/json' } }));
+    vi.stubGlobal('fetch', fetcher);
+    const { supabase } = await import('./supabase');
+    map.set(storageKey, JSON.stringify({ ...session(), access_token: 'other-tab' }));
+    await supabase.from('user_settings').select('user_id');
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(new Headers((fetcher.mock.calls[0] as [string, RequestInit])[1].headers).get('Authorization')).toBe(
+      'Bearer other-tab',
+    );
+  });
+  it('does not retry a failing refresh for every request in a burst', async () => {
+    map.set(storageKey, JSON.stringify({ ...session(), expires_at: Date.now() / 1000 - 10 }));
+    vi.stubEnv('VITE_SUPABASE_URL', 'https://test.supabase.co');
+    const fetcher = vi
+      .fn()
+      .mockImplementation(async (input: string) =>
+        input.includes('grant_type=refresh_token')
+          ? new Response('{}', { status: 503 })
+          : new Response('[]', { headers: { 'Content-Type': 'application/json' } }),
+      );
+    vi.stubGlobal('fetch', fetcher);
+    const { supabase } = await import('./supabase');
+    await supabase.from('user_settings').select('user_id');
+    await Promise.all([1, 2, 3].map(() => supabase.from('user_settings').select('user_id')));
+    const refreshCalls = fetcher.mock.calls.filter(([input]) => String(input).includes('grant_type=refresh_token'));
+    expect(refreshCalls).toHaveLength(1);
+  });
+  it('derives expires_at from expires_in so a signed-in session survives a reload', async () => {
+    map.clear();
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValue(
+          new Response(JSON.stringify({ session: { access_token: 't', expires_in: 3600, user: { id: 'alice' } } })),
+        ),
+    );
+    const { supabase } = await import('./supabase');
+    await supabase.auth.signInWithPassword({ email: 'a@example.com', password: 'not-a-real-password' });
+    const stored = JSON.parse(map.get(storageKey) ?? '{}') as { expires_at?: number };
+    expect(stored.expires_at).toBeGreaterThan(Date.now() / 1000 + 3000);
+  });
   it('handles registration requiring email confirmation without a session', async () => {
     vi.stubGlobal(
       'fetch',

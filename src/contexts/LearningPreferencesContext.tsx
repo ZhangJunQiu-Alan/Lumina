@@ -11,6 +11,7 @@ import {
 import { useAuth } from './AuthContext';
 import type { LearningPreferences } from '../types';
 import {
+  getCachedLearningPreferences,
   getLearningPreferences,
   LEARNING_PREFERENCES_DEFAULTS,
   mergeLearningPreferences,
@@ -53,6 +54,8 @@ export function LearningPreferencesProvider({ children }: PropsWithChildren) {
         return;
       }
 
+      const cachedPreferences = getCachedLearningPreferences(userId);
+      if (cachedPreferences) setPreferences(cachedPreferences);
       setIsLoading(true);
       try {
         const nextPreferences = await getLearningPreferences(userId);
@@ -62,7 +65,7 @@ export function LearningPreferencesProvider({ children }: PropsWithChildren) {
         loadedUserIdRef.current = userId;
       } catch (error) {
         if (loadRunId !== loadRunIdRef.current) return;
-        setPreferences(LEARNING_PREFERENCES_DEFAULTS);
+        setPreferences(cachedPreferences ?? LEARNING_PREFERENCES_DEFAULTS);
         setLoadError(error instanceof Error ? error.message : '学习设置读取失败');
       } finally {
         if (loadRunId === loadRunIdRef.current) {
@@ -90,7 +93,11 @@ export function LearningPreferencesProvider({ children }: PropsWithChildren) {
       }
 
       try {
-        const persisted = await saveLearningPreferences(userId, optimisticPreferences);
+        // The initial read failed, so `preferences` may be defaults or a stale cache: merge the
+        // patch onto the server row instead of overwriting every other setting with it.
+        const basePreferences =
+          loadedUserIdRef.current === userId ? previousPreferences : await getLearningPreferences(userId);
+        const persisted = await saveLearningPreferences(userId, mergeLearningPreferences(basePreferences, patch));
         setPreferences(persisted);
         setLoadError('');
         loadedUserIdRef.current = userId;

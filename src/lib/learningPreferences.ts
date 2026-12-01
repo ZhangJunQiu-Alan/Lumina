@@ -27,7 +27,7 @@ function buildLocalPreferencesKey(userId: string) {
   return `${LOCAL_LEARNING_PREFERENCES_KEY}:${userId}`;
 }
 
-function getLocalLearningPreferences(userId: string): LearningPreferences | null {
+export function getCachedLearningPreferences(userId: string): LearningPreferences | null {
   if (typeof window === 'undefined') return null;
 
   try {
@@ -50,7 +50,7 @@ function saveLocalLearningPreferences(userId: string, preferences: LearningPrefe
 }
 
 export async function getLearningPreferences(userId: string): Promise<LearningPreferences> {
-  const localPreferences = getLocalLearningPreferences(userId);
+  const localPreferences = getCachedLearningPreferences(userId);
   const { data, error } = await supabase
     .from('user_settings')
     .select(LEARNING_PREFERENCES_SELECT)
