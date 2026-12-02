@@ -80,6 +80,7 @@ CREATE OR REPLACE FUNCTION record_vocabulary_lookup_miss(
 )
 RETURNS VOID
 LANGUAGE plpgsql
+SET search_path = public
 AS $$
 DECLARE
   normalized_word TEXT := LOWER(TRIM(REGEXP_REPLACE(COALESCE(p_word, ''), '\s+', ' ', 'g')));
@@ -115,6 +116,9 @@ BEGIN
     END;
 END;
 $$;
+
+REVOKE ALL ON FUNCTION public.record_vocabulary_lookup_miss(TEXT, TEXT, TEXT) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.record_vocabulary_lookup_miss(TEXT, TEXT, TEXT) TO service_role;
 
 -- Cached TTS audio for example sentences
 CREATE TABLE IF NOT EXISTS example_audio_cache (
@@ -731,7 +735,7 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.persist_vocabulary_entries(JSONB, TEXT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.persist_vocabulary_entries(JSONB, TEXT) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.persist_vocabulary_entries(JSONB, TEXT) TO service_role;
 
 CREATE OR REPLACE FUNCTION public.submit_ielts_reading_attempt(
@@ -811,7 +815,7 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.submit_ielts_reading_attempt(TEXT, UUID, TIMESTAMPTZ, TIMESTAMPTZ, INTEGER, INTEGER, INTEGER, JSONB) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.submit_ielts_reading_attempt(TEXT, UUID, TIMESTAMPTZ, TIMESTAMPTZ, INTEGER, INTEGER, INTEGER, JSONB) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.submit_ielts_reading_attempt(TEXT, UUID, TIMESTAMPTZ, TIMESTAMPTZ, INTEGER, INTEGER, INTEGER, JSONB) TO service_role;
 
 CREATE OR REPLACE FUNCTION public.submit_ielts_listening_attempt(
@@ -891,7 +895,7 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.submit_ielts_listening_attempt(TEXT, UUID, TIMESTAMPTZ, TIMESTAMPTZ, INTEGER, INTEGER, INTEGER, JSONB) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.submit_ielts_listening_attempt(TEXT, UUID, TIMESTAMPTZ, TIMESTAMPTZ, INTEGER, INTEGER, INTEGER, JSONB) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.submit_ielts_listening_attempt(TEXT, UUID, TIMESTAMPTZ, TIMESTAMPTZ, INTEGER, INTEGER, INTEGER, JSONB) TO service_role;
 
 CREATE OR REPLACE FUNCTION public.create_learning_group_exclusive(
@@ -989,7 +993,7 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.create_learning_group_exclusive(TEXT, TEXT, TEXT, TEXT, UUID[]) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.create_learning_group_exclusive(TEXT, TEXT, TEXT, TEXT, UUID[]) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.create_learning_group_exclusive(TEXT, TEXT, TEXT, TEXT, UUID[]) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.create_learning_group_exclusive(TEXT, TEXT, TEXT, TEXT, UUID[]) TO service_role;
 
@@ -1137,7 +1141,7 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.mark_learning_group_word_progress(UUID, UUID[], TEXT, BOOLEAN, BOOLEAN) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.mark_learning_group_word_progress(UUID, UUID[], TEXT, BOOLEAN, BOOLEAN) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.mark_learning_group_word_progress(UUID, UUID[], TEXT, BOOLEAN, BOOLEAN) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.mark_learning_group_word_progress(UUID, UUID[], TEXT, BOOLEAN, BOOLEAN) TO service_role;
 
@@ -1148,6 +1152,7 @@ CREATE OR REPLACE FUNCTION public.learning_group_library_key(
 RETURNS TEXT
 LANGUAGE sql
 IMMUTABLE
+SET search_path = pg_catalog
 AS $$
   SELECT CASE
     WHEN p_source_type = 'system'
@@ -1384,11 +1389,29 @@ CREATE POLICY "vocabulary_issue_reports_owner_delete" ON vocabulary_issue_report
 CREATE POLICY "generated_articles_owner_select" ON generated_articles
   FOR SELECT USING (auth.uid()::text = user_id);
 CREATE POLICY "generated_articles_owner_insert" ON generated_articles
-  FOR INSERT WITH CHECK (auth.uid()::text = user_id);
+  FOR INSERT WITH CHECK (
+    auth.uid()::text = user_id
+    AND EXISTS (
+      SELECT 1
+      FROM learning_groups lg
+      WHERE lg.id = generated_articles.learning_group_id
+        AND lg.user_id = auth.uid()::text
+    )
+  );
 CREATE POLICY "generated_articles_owner_update" ON generated_articles
-  FOR UPDATE USING (auth.uid()::text = user_id) WITH CHECK (auth.uid()::text = user_id);
+  FOR UPDATE USING (auth.uid()::text = user_id) WITH CHECK (
+    auth.uid()::text = user_id
+    AND EXISTS (
+      SELECT 1
+      FROM learning_groups lg
+      WHERE lg.id = generated_articles.learning_group_id
+        AND lg.user_id = auth.uid()::text
+    )
+  );
 CREATE POLICY "generated_articles_owner_delete" ON generated_articles
   FOR DELETE USING (auth.uid()::text = user_id);
+
+REVOKE ALL ON TABLE learning_groups, learning_group_words, review_states, review_events, generated_articles FROM anon;
 
 CREATE POLICY "ielts_reading_books_authenticated_select" ON ielts_reading_books
   FOR SELECT USING (auth.uid() IS NOT NULL);
@@ -1573,7 +1596,7 @@ DECLARE
   v_event_next_review TIMESTAMPTZ;
 BEGIN
   -- Security check: when called by an authenticated user, prevent impersonation
-  IF auth.uid() IS NOT NULL AND auth.uid()::TEXT <> p_user_id THEN
+  IF COALESCE((SELECT auth.role()), '') <> 'service_role' AND (SELECT auth.uid())::TEXT IS DISTINCT FROM p_user_id THEN
     RAISE EXCEPTION 'Unauthorized: user ID mismatch';
   END IF;
 
@@ -1805,7 +1828,7 @@ $$;
 
 REVOKE ALL ON FUNCTION public.record_review_attempt_atomic(
   TEXT, UUID, UUID, TEXT, BOOLEAN, INTEGER, TEXT, TIMESTAMPTZ, BOOLEAN, TEXT, REAL, INTEGER, DATE, TIMESTAMPTZ
-) FROM PUBLIC;
+) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.record_review_attempt_atomic(
   TEXT, UUID, UUID, TEXT, BOOLEAN, INTEGER, TEXT, TIMESTAMPTZ, BOOLEAN, TEXT, REAL, INTEGER, DATE, TIMESTAMPTZ
 ) TO authenticated;
@@ -1842,7 +1865,7 @@ DECLARE
   v_all_steps_done BOOLEAN;
 BEGIN
   -- Security check: when called by an authenticated user, prevent impersonation
-  IF auth.uid() IS NOT NULL AND auth.uid()::TEXT <> p_user_id THEN
+  IF COALESCE((SELECT auth.role()), '') <> 'service_role' AND (SELECT auth.uid())::TEXT IS DISTINCT FROM p_user_id THEN
     RAISE EXCEPTION 'Unauthorized: user ID mismatch';
   END IF;
 
@@ -2055,7 +2078,7 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.complete_learning_group_atomic(TEXT, UUID, UUID[], TEXT, DATE) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.complete_learning_group_atomic(TEXT, UUID, UUID[], TEXT, DATE) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.complete_learning_group_atomic(TEXT, UUID, UUID[], TEXT, DATE) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.complete_learning_group_atomic(TEXT, UUID, UUID[], TEXT, DATE) TO service_role;
 

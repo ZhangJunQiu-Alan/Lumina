@@ -8,6 +8,7 @@ import {
   sanitizeWordInput,
 } from '../../shared/wordBatch';
 import { normalizeRound2ChoiceDistractors } from '../../shared/round2ChoiceDistractors';
+import { isVocabularyEntryReady } from '../../shared/vocabularyEntryReadiness';
 
 export type GroupSourceType = 'custom' | 'system';
 export type SavedWordSource = 'import' | 'reading_popup' | 'manual';
@@ -222,28 +223,6 @@ function mapVocabularyEntry(row: VocabularyItemRow): PersistedVocabularyEntry {
     audio_uk_url: row.audio_uk_url,
     audio_us_url: row.audio_us_url,
   };
-}
-
-function isVocabularyEntryReady(entry: PersistedVocabularyEntry) {
-  const sensesReady =
-    entry.senses.length > 0 &&
-    entry.senses.every((sense) =>
-      Boolean(
-        sense.pos.trim() &&
-        sense.meaning_zh.trim() &&
-        sense.example_sentence.trim() &&
-        sense.example_translation_zh.trim(),
-      ),
-    );
-
-  return Boolean(
-    entry.ipa_uk.trim() &&
-    entry.ipa_us.trim() &&
-    entry.primary_meaning_zh.trim() &&
-    entry.morphology.summary_zh.trim() &&
-    entry.memory_tip.trim() &&
-    sensesReady,
-  );
 }
 
 async function loadVocabularyEntriesByNormalizedWords(words: string[]) {

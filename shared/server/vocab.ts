@@ -11,6 +11,7 @@ import { supabaseAdmin } from './supabase.ts';
 import { normalizeRound2ChoiceDistractors } from '../round2ChoiceDistractors.ts';
 import type { Round2ChoiceDistractor } from '../types.ts';
 import { analyzeWordBatch, formatDuplicateWordsMessage, normalizeWordKey, sanitizeWordInput } from '../wordBatch.ts';
+import { isVocabularyEntryReady } from '../vocabularyEntryReadiness.ts';
 
 export type EnrichmentLevel = 'lite' | 'full';
 
@@ -419,13 +420,24 @@ export async function persistFullVocabularyEntries(
     throw new Error(formatDuplicateWordsMessage(batch.duplicateWords));
   }
 
-  const { error } = await supabaseAdmin.rpc('persist_vocabulary_entries', {
-    p_entries: preparedEntries,
-    p_source_type: sourceType,
-  });
+  // Entries come from the client, so never let them replace a finished shared entry
+  // that other learners already study; only new or incomplete words are written.
+  const readyWordKeys = new Set(
+    (await fetchFullVocabularyEntriesByWords(batch.words))
+      .filter(isVocabularyEntryReady)
+      .map((entry) => normalizeWordKey(entry.word)),
+  );
+  const writableEntries = preparedEntries.filter((entry) => !readyWordKeys.has(normalizeWordKey(entry.word)));
 
-  if (error) {
-    throw new Error(`persist_vocabulary_entries failed: ${error.message}`);
+  if (writableEntries.length > 0) {
+    const { error } = await supabaseAdmin.rpc('persist_vocabulary_entries', {
+      p_entries: writableEntries,
+      p_source_type: sourceType,
+    });
+
+    if (error) {
+      throw new Error(`persist_vocabulary_entries failed: ${error.message}`);
+    }
   }
 
   const persistedEntries = await fetchFullVocabularyEntriesByWords(batch.words);

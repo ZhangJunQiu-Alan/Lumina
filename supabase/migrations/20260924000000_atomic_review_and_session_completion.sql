@@ -44,7 +44,7 @@ DECLARE
   v_event_next_review TIMESTAMPTZ;
 BEGIN
   -- Security check: when called by an authenticated user, prevent impersonation
-  IF auth.uid() IS NOT NULL AND auth.uid()::TEXT <> p_user_id THEN
+  IF COALESCE((SELECT auth.role()), '') <> 'service_role' AND (SELECT auth.uid())::TEXT IS DISTINCT FROM p_user_id THEN
     RAISE EXCEPTION 'Unauthorized: user ID mismatch';
   END IF;
 
@@ -276,7 +276,7 @@ $$;
 
 REVOKE ALL ON FUNCTION public.record_review_attempt_atomic(
   TEXT, UUID, UUID, TEXT, BOOLEAN, INTEGER, TEXT, TIMESTAMPTZ, BOOLEAN, TEXT, REAL, INTEGER, DATE, TIMESTAMPTZ
-) FROM PUBLIC;
+) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.record_review_attempt_atomic(
   TEXT, UUID, UUID, TEXT, BOOLEAN, INTEGER, TEXT, TIMESTAMPTZ, BOOLEAN, TEXT, REAL, INTEGER, DATE, TIMESTAMPTZ
 ) TO authenticated;
@@ -313,7 +313,7 @@ DECLARE
   v_all_steps_done BOOLEAN;
 BEGIN
   -- Security check: when called by an authenticated user, prevent impersonation
-  IF auth.uid() IS NOT NULL AND auth.uid()::TEXT <> p_user_id THEN
+  IF COALESCE((SELECT auth.role()), '') <> 'service_role' AND (SELECT auth.uid())::TEXT IS DISTINCT FROM p_user_id THEN
     RAISE EXCEPTION 'Unauthorized: user ID mismatch';
   END IF;
 
@@ -526,6 +526,6 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.complete_learning_group_atomic(TEXT, UUID, UUID[], TEXT, DATE) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.complete_learning_group_atomic(TEXT, UUID, UUID[], TEXT, DATE) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.complete_learning_group_atomic(TEXT, UUID, UUID[], TEXT, DATE) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.complete_learning_group_atomic(TEXT, UUID, UUID[], TEXT, DATE) TO service_role;
