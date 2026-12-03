@@ -2,14 +2,15 @@ import { motion } from 'motion/react';
 import { duration, ease } from '../../lib/motion';
 import { BookMarked, BookOpen, ClipboardList, LayoutDashboard, User } from 'lucide-react';
 import { LuminaLogo } from '../brand/LuminaLogo';
+import { IELTS_PRACTICE_ENABLED } from '../../lib/aiFeatures';
 
 const NAV_ITEMS = [
   { to: '/app/home', icon: LayoutDashboard, label: '首页' },
   { to: '/app/library', icon: BookOpen, label: '词库' },
-  { to: '/app/ielts', icon: ClipboardList, label: '雅思' },
+  ...(IELTS_PRACTICE_ENABLED ? [{ to: '/app/ielts', icon: ClipboardList, label: '雅思' }] : []),
   { to: '/app/notebook', icon: BookMarked, label: '生词' },
   { to: '/app/profile', icon: User, label: '账号' },
-] as const;
+];
 
 interface SidebarProps {
   activePath: string;

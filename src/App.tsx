@@ -28,6 +28,7 @@ import { fetchDueReviewWords } from './lib/reviewApi';
 import { attemptBuffer } from './lib/attemptBuffer';
 import { readLocal, writeLocal } from './lib/durableStorage';
 import { cacheLearningRecovery, readLearningRecovery, type ReviewRecovery } from './lib/learningRecovery';
+import { toRoutineDateKey } from './lib/routineDate';
 import { useAuth } from './contexts/AuthContext';
 import { useLearningPreferences } from './contexts/LearningPreferencesContext';
 import { SavedWordsProvider } from './contexts/SavedWordsContext';
@@ -70,6 +71,7 @@ import { deleteOfficialLearningLibrary } from './lib/libraryApi';
 import {
   ARTICLE_REINFORCEMENT_ENABLED,
   IELTS_LISTENING_ENABLED,
+  IELTS_PRACTICE_ENABLED,
   PERSONAL_VOCAB_IMPORT_ENABLED,
 } from './lib/aiFeatures';
 import type { LearningSessionSnapshot } from './components/learning/LearningEngine';
@@ -126,6 +128,20 @@ interface HomeStartSelection {
 }
 
 type OfficialLearningStartTarget = Pick<HomeOfficialLibraryOption, 'existingGroupCount' | 'libraryId' | 'mode'>;
+
+type StoredReviewRecovery = ReviewRecovery & { routineDate: string };
+
+function reviewRecoveryKey(userId: string) {
+  return `lumina.review-recovery.v1.${userId}`;
+}
+
+function clearReviewRecovery(userId: string) {
+  try {
+    localStorage.removeItem(reviewRecoveryKey(userId));
+  } catch {
+    window.dispatchEvent(new Event('lumina:storage-error'));
+  }
+}
 
 function areArraysEqual<T>(left: readonly T[] = [], right: readonly T[] = []) {
   return left.length === right.length && left.every((value, index) => value === right[index]);
@@ -215,11 +231,17 @@ export default function App() {
   const [round, setRound] = useState<RoundType>('round1');
   const [activeWords, setActiveWords] = useState<Word[]>([]);
   const [activeReviewRecovery, setActiveReviewRecovery] = useState<ReviewRecovery | null>(null);
+  const reviewRoutineDateRef = useRef<string | null>(null);
   const handleReviewChange = useCallback(
     (recovery: ReviewRecovery) => {
-      if (!user) return;
-      writeLocal(`lumina.review-recovery.v1.${user.id}`, recovery);
-      writeLocal(`lumina.last-session-mode.v1.${user.id}`, 'review');
+      const routineDate = reviewRoutineDateRef.current;
+      if (!user || !routineDate) return;
+      try {
+        writeLocal(reviewRecoveryKey(user.id), { ...recovery, routineDate });
+        writeLocal(`lumina.last-session-mode.v1.${user.id}`, 'review');
+      } catch {
+        // writeLocal reports the storage failure to SyncStatus.
+      }
     },
     [user],
   );
@@ -242,7 +264,7 @@ export default function App() {
   const routeSection = location.pathname.split('/')[2] ?? '';
   const isHomeRoute = location.pathname.startsWith('/app/home');
   const isIeltsTestRoute =
-    location.pathname.startsWith('/app/ielts-reading/test/') ||
+    (IELTS_PRACTICE_ENABLED && location.pathname.startsWith('/app/ielts-reading/test/')) ||
     (IELTS_LISTENING_ENABLED && location.pathname.startsWith('/app/ielts-listening/test/'));
   const recallRoundEnabled = learningPreferences.reinforcementRound3Enabled;
   const dictationRoundEnabled = learningPreferences.round2Enabled;
@@ -477,10 +499,14 @@ export default function App() {
           return;
         }
 
-        if (!ARTICLE_REINFORCEMENT_ENABLED && restoredOrInitialSession.round === 'article') {
-          await clearLearningGroupSession(user.id, groupId, { markCompleted: true }).catch((error) => {
-            console.error('Failed to close article-only learning session:', error);
-          });
+        if (!articleReinforcementEnabled && restoredOrInitialSession.round === 'article') {
+          const scopedWords = filterWordsToRound1Confirmed(words, restoredOrInitialSession.round1ConfirmedWordIds);
+          await completeLearningGroupAtomic(
+            user.id,
+            groupId,
+            scopedWords.map((word) => word.id),
+            { timeZone: resolveBrowserTimeZone() },
+          );
           invalidateLibraryCache(user.id);
           resetActiveLearningState();
           navigateWithFreshHomeStats('/app/home');
@@ -595,6 +621,51 @@ export default function App() {
     [fetchStats, openLearningGroup, user],
   );
 
+  const startReview = useCallback(
+    async (stored: StoredReviewRecovery | null, navigateToSession = false) => {
+      if (!user) return;
+      setIsStartingSession(true);
+      try {
+        const timeZone = resolveBrowserTimeZone();
+        const routineDate = toRoutineDateKey(new Date(), timeZone);
+        const recovery = stored?.routineDate === routineDate && stored.words?.length ? stored : null;
+        if (stored && !recovery) clearReviewRecovery(user.id);
+        const dueWords = recovery ? recovery.words : await fetchDueReviewWords();
+        if (dueWords.length === 0) {
+          await fetchStats({ forceRefresh: true });
+          return;
+        }
+
+        if (navigateToSession || !recovery) {
+          await markRoutineReviewStarted(user.id, {
+            timeZone,
+            startingDueCount: dueWords.length,
+          }).catch((error) => {
+            console.error('Failed to mark review step as started:', error);
+          });
+        }
+
+        setReviewSummary([]);
+        cancelArticleGeneration();
+        activeLearningGroupIdRef.current = null;
+        setActiveLearningGroupId(null);
+        setActiveSessionSeed(null);
+        reviewRoutineDateRef.current = routineDate;
+        setActiveWords(dueWords);
+        setActiveReviewRecovery(recovery);
+        setArticleSentences(null);
+        setRound('review');
+        if (navigateToSession) navigate('/app/session');
+      } catch (error) {
+        console.error('Failed to start review session:', error);
+        setSessionStartError(error instanceof Error ? error.message : '复习加载失败，请重试。');
+      } finally {
+        setIsStartingSession(false);
+      }
+    },
+    [cancelArticleGeneration, fetchStats, navigate, setActiveSessionSeed, setArticleSentences, user],
+  );
+
   const handleStart = async (selection: HomeStartSelection = {}) => {
     if (!user) return;
 
@@ -610,38 +681,7 @@ export default function App() {
     }
 
     if (routineCard.ctaMode === 'start_review' || routineCard.ctaMode === 'continue_review') {
-      setIsStartingSession(true);
-      try {
-        const recovery = readLocal<ReviewRecovery>(`lumina.review-recovery.v1.${user.id}`);
-        const dueWords = recovery?.words?.length ? recovery.words : await fetchDueReviewWords();
-        if (dueWords.length === 0) {
-          await fetchStats({ forceRefresh: true });
-          return;
-        }
-
-        await markRoutineReviewStarted(user.id, {
-          timeZone: resolveBrowserTimeZone(),
-          startingDueCount: dueWords.length,
-        }).catch((error) => {
-          console.error('Failed to mark review step as started:', error);
-        });
-
-        setReviewSummary([]);
-        cancelArticleGeneration();
-        activeLearningGroupIdRef.current = null;
-        setActiveLearningGroupId(null);
-        setActiveSessionSeed(null);
-        setActiveWords(dueWords);
-        setActiveReviewRecovery(recovery?.words?.length ? recovery : null);
-        setArticleSentences(null);
-        setRound('review');
-        navigate('/app/session');
-      } catch (error) {
-        console.error('Failed to start review session:', error);
-        setSessionStartError(error instanceof Error ? error.message : '复习加载失败，请重试。');
-      } finally {
-        setIsStartingSession(false);
-      }
+      await startReview(readLocal<StoredReviewRecovery>(reviewRecoveryKey(user.id)), true);
       return;
     }
 
@@ -860,11 +900,15 @@ export default function App() {
       lastSessionChangeSignatureRef.current = nextSignature;
       setActiveSessionSeed(sessionSeed);
 
-      cacheLearningRecovery(user.id, activeLearningGroupId, {
-        groupTitle: '',
-        words: scopedWords,
-        session: sessionSeed,
-      });
+      try {
+        cacheLearningRecovery(user.id, activeLearningGroupId, {
+          groupTitle: '',
+          words: scopedWords,
+          session: sessionSeed,
+        });
+      } catch {
+        // writeLocal reports the storage failure to SyncStatus.
+      }
 
       const persistSessionPromise = persistLearningGroupSession(user.id, sessionSeed).catch((error) => {
         console.error('Failed to persist learning session snapshot:', error);
@@ -935,7 +979,7 @@ export default function App() {
   const handleRoundComplete = useCallback(
     async (completedSession?: LearningSessionSnapshot) => {
       if (round === 'review') {
-        if (user) writeLocal(`lumina.review-recovery.v1.${user.id}`, null);
+        if (user) clearReviewRecovery(user.id);
         await attemptBuffer.flush();
 
         if (user) {
@@ -1408,23 +1452,23 @@ export default function App() {
       return;
     }
 
-    if (user && activeWords.length === 0 && readLocal(`lumina.last-session-mode.v1.${user.id}`) === 'review') {
-      const recovery = readLocal<ReviewRecovery>(`lumina.review-recovery.v1.${user.id}`);
-      if (recovery?.words?.length) {
-        setActiveWords(recovery.words);
-        setActiveReviewRecovery(recovery);
-        setActiveLearningGroupId(null);
-        setActiveSessionSeed(null);
-        setRound('review');
+    if (!user || activeWords.length > 0 || isStartingSession) return;
+    if (sessionAutoRestoreRef.current === 'review') return;
+
+    if (readLocal(`lumina.last-session-mode.v1.${user.id}`) === 'review') {
+      const recovery = readLocal<StoredReviewRecovery>(reviewRecoveryKey(user.id));
+      if (recovery) {
+        sessionAutoRestoreRef.current = 'review';
+        void startReview(recovery);
         return;
       }
     }
 
     const resumeGroupId =
-      (user ? readLocal<string>(`lumina.last-learning.v1.${user.id}`) : null) ??
+      readLocal<string>(`lumina.last-learning.v1.${user.id}`) ??
       (stats.routineCard.ctaMode === 'continue_learning' ? stats.routineCard.boundLearningGroupId : null);
 
-    if (!user || activeWords.length > 0 || isStartingSession || !resumeGroupId) {
+    if (!resumeGroupId) {
       return;
     }
 
@@ -1439,7 +1483,7 @@ export default function App() {
     isSessionRoute,
     isStartingSession,
     openLearningGroup,
-    setActiveSessionSeed,
+    startReview,
     stats.routineCard.boundLearningGroupId,
     stats.routineCard.ctaMode,
     user,
@@ -1518,6 +1562,8 @@ export default function App() {
                         path="home"
                         element={
                           <HomeView
+                            key={user?.id}
+                            userId={user?.id}
                             stats={homeStats}
                             onSelectOrbitDate={handleSelectOrbitDate}
                             onStart={(selection) => {
@@ -1576,19 +1622,40 @@ export default function App() {
                           PERSONAL_VOCAB_IMPORT_ENABLED ? <ImportView /> : <Navigate to="/app/library" replace />
                         }
                       />
-                      <Route path="ielts" element={<IeltsHomeView />} />
-                      <Route path="ielts-reading" element={<IeltsReadingHomeView />} />
-                      <Route path="ielts-reading/test/:testId" element={<IeltsReadingTestView />} />
+                      <Route
+                        path="ielts"
+                        element={IELTS_PRACTICE_ENABLED ? <IeltsHomeView /> : <Navigate to="/app/home" replace />}
+                      />
+                      <Route
+                        path="ielts-reading"
+                        element={
+                          IELTS_PRACTICE_ENABLED ? <IeltsReadingHomeView /> : <Navigate to="/app/home" replace />
+                        }
+                      />
+                      <Route
+                        path="ielts-reading/test/:testId"
+                        element={
+                          IELTS_PRACTICE_ENABLED ? <IeltsReadingTestView /> : <Navigate to="/app/home" replace />
+                        }
+                      />
                       <Route
                         path="ielts-listening"
                         element={
-                          IELTS_LISTENING_ENABLED ? <IeltsListeningHomeView /> : <Navigate to="/app/ielts" replace />
+                          IELTS_LISTENING_ENABLED ? (
+                            <IeltsListeningHomeView />
+                          ) : (
+                            <Navigate to={IELTS_PRACTICE_ENABLED ? '/app/ielts' : '/app/home'} replace />
+                          )
                         }
                       />
                       <Route
                         path="ielts-listening/test/:testId"
                         element={
-                          IELTS_LISTENING_ENABLED ? <IeltsListeningTestView /> : <Navigate to="/app/ielts" replace />
+                          IELTS_LISTENING_ENABLED ? (
+                            <IeltsListeningTestView />
+                          ) : (
+                            <Navigate to={IELTS_PRACTICE_ENABLED ? '/app/ielts' : '/app/home'} replace />
+                          )
                         }
                       />
                       <Route path="notebook" element={<NotebookView />} />

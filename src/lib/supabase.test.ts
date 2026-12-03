@@ -1,4 +1,6 @@
+import { createHash, webcrypto } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { formatAuthErrorFeedback } from './authErrors';
 
 const storageKey = 'lumina.localAuth.session';
 const session = () => ({
@@ -10,6 +12,8 @@ const session = () => ({
 let map: Map<string, string>;
 beforeEach(() => {
   vi.resetModules();
+  window.history.replaceState(null, '', '/');
+  window.sessionStorage.clear();
   map = new Map([[storageKey, JSON.stringify(session())]]);
   vi.stubGlobal('localStorage', {
     getItem: (key: string) => map.get(key) ?? null,
@@ -20,6 +24,8 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
+  window.history.replaceState(null, '', '/');
+  window.sessionStorage.clear();
 });
 
 describe('session recovery', () => {
@@ -145,5 +151,95 @@ describe('session recovery', () => {
     const result = await supabase.auth.signUp({ email: 'test@example.com', password: 'not-a-real-password' });
     expect(result.error).toBeNull();
     expect(result.data.session).toBeNull();
+  });
+});
+
+describe('password reset', () => {
+  it('validates implicit recovery tokens, clears the URL, and uses the recovery bearer to update the password', async () => {
+    window.history.replaceState(
+      null,
+      '',
+      '/auth?next=%2Fapp%2Fhome#access_token=recovered&refresh_token=renew&type=recovery',
+    );
+    const fetcher = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ session: { ...session(), access_token: 'recovered', refresh_token: '' } }))
+      .mockResolvedValueOnce(Response.json({ ok: true }));
+    vi.stubGlobal('fetch', fetcher);
+    const { supabase } = await import('./supabase');
+    const listener = vi.fn();
+    supabase.auth.onAuthStateChange(listener);
+
+    expect((await supabase.auth.getSession()).data.session?.refresh_token).toBe('renew');
+    expect(listener).toHaveBeenCalledWith('PASSWORD_RECOVERY', expect.objectContaining({ access_token: 'recovered' }));
+    expect(location.search).toBe('?next=%2Fapp%2Fhome');
+    expect(location.hash).toBe('');
+    expect(fetcher.mock.calls[0]).toEqual([
+      expect.stringContaining('/api/auth/session'),
+      expect.objectContaining({ headers: expect.objectContaining({ Authorization: 'Bearer recovered' }) }),
+    ]);
+    expect((await supabase.auth.updateUser({ password: 'updated-password' })).error).toBeNull();
+    expect(fetcher.mock.calls[1]).toEqual([
+      expect.stringContaining('/api/auth/update-password'),
+      expect.objectContaining({
+        headers: expect.objectContaining({ Authorization: 'Bearer recovered' }),
+        body: JSON.stringify({ password: 'updated-password' }),
+      }),
+    ]);
+  });
+
+  it('sends the redirect and PKCE challenge, then exchanges the callback code once', async () => {
+    map.clear();
+    vi.stubGlobal('crypto', webcrypto);
+    const fetcher = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ ok: true }))
+      .mockResolvedValueOnce(Response.json({ session: { ...session(), access_token: 'exchanged' } }));
+    vi.stubGlobal('fetch', fetcher);
+    const { supabase } = await import('./supabase');
+    const redirectTo = 'https://lumina.college/auth';
+    expect((await supabase.auth.resetPasswordForEmail('user@example.com', { redirectTo })).error).toBeNull();
+    const request = JSON.parse(fetcher.mock.calls[0][1].body);
+    const verifier = map.get('lumina.localAuth.recoveryVerifier')!;
+    expect(request).toEqual({
+      email: 'user@example.com',
+      redirectTo,
+      codeChallenge: createHash('sha256').update(verifier).digest('base64url'),
+    });
+    window.history.replaceState(null, '', '/auth?code=received-code');
+    const listener = vi.fn();
+    supabase.auth.onAuthStateChange(listener);
+    const [first, second] = await Promise.all([supabase.auth.getSession(), supabase.auth.getSession()]);
+    expect(first).toEqual(second);
+    expect(listener).toHaveBeenCalledWith('PASSWORD_RECOVERY', expect.objectContaining({ access_token: 'exchanged' }));
+    expect(location.search).toBe('');
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(fetcher.mock.calls[1][0]).toContain('/api/auth/recovery-exchange');
+    expect(JSON.parse(fetcher.mock.calls[1][1].body)).toEqual({ code: 'received-code', codeVerifier: verifier });
+    expect(map.has('lumina.localAuth.recoveryVerifier')).toBe(false);
+  });
+
+  it('rejects an expired callback without replacing an existing session or leaving its credentials in the URL', async () => {
+    window.history.replaceState(null, '', '/auth#access_token=expired&refresh_token=expired&type=recovery');
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({}, { status: 401 })));
+    const { supabase } = await import('./supabase');
+    const result = await supabase.auth.getSession();
+    expect(result.error).toMatchObject({ code: 'invalid_recovery_link' });
+    expect(result.data.session?.access_token).toBe('test-token');
+    expect(location.hash).toBe('');
+  });
+});
+
+describe('sign-in feedback', () => {
+  it.each([
+    ['invalid_credentials', '邮箱或密码错误'],
+    ['email_not_confirmed', '邮箱尚未验证'],
+    ['rate_limited', '尝试次数过多'],
+  ])('preserves and translates API error code %s', async (code, message) => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ error: '登录失败', code }, { status: 401 })));
+    const { supabase } = await import('./supabase');
+    const { error } = await supabase.auth.signInWithPassword({ email: 'user@example.com', password: 'wrong' });
+    expect(error).toMatchObject({ code });
+    expect(formatAuthErrorFeedback(error)).toContain(message);
   });
 });

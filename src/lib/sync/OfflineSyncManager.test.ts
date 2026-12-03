@@ -69,7 +69,7 @@ describe('OfflineSyncManager: Poison Pill Isolation & Resilience', () => {
     expect(deadLetters[0].fatalReason).toContain('HTTP 400');
   });
 
-  it('performs exponential backoff on transient 500 errors and only dead-letters after exhausting retries', async () => {
+  it('backs off on transient 500 errors and only dead-letters after many failures', async () => {
     let attempts = 0;
     registerSyncHandler('flaky', async () => {
       attempts += 1;
@@ -78,29 +78,157 @@ describe('OfflineSyncManager: Poison Pill Isolation & Resilience', () => {
       throw error;
     });
 
-    enqueueSync('alice', 'flaky-job', 'flaky', { attempt: 1 }, { maxRetries: 3 });
+    enqueueSync('alice', 'flaky-job', 'flaky', { attempt: 1 });
 
-    // Initial attempt: retry 1 fails, enters 1s backoff
     await flushSyncQueue('alice');
     expect(attempts).toBe(1);
-    expect(pendingJobs('alice')).toHaveLength(1);
     expect(pendingJobs('alice')[0].retryCount).toBe(1);
-    expect(deadLetterJobs('alice')).toHaveLength(0);
 
-    // Advance 1s: retry 2 fails, enters 2s backoff
+    // Automatic flushes respect the backoff instead of burning retries.
+    await flushSyncQueue('alice');
+    await flushSyncQueue('alice');
+    expect(attempts).toBe(1);
+
     await vi.advanceTimersByTimeAsync(1100);
     expect(attempts).toBe(2);
-    expect(pendingJobs('alice')[0].retryCount).toBe(2);
     expect(deadLetterJobs('alice')).toHaveLength(0);
 
-    // Advance 2s: retry 3 fails -> maxRetries reached -> moved to dead letter queue
-    await vi.advanceTimersByTimeAsync(2100);
-    expect(attempts).toBe(3);
+    await vi.advanceTimersByTimeAsync(24 * 60 * 60 * 1000);
+    expect(attempts).toBe(20);
     expect(pendingJobs('alice')).toHaveLength(0);
-
     const deadLetters = deadLetterJobs('alice');
     expect(deadLetters).toHaveLength(1);
     expect(deadLetters[0].fatalReason).toContain('Exceeded max retry');
+  });
+
+  it('treats an expired session (401) as transient', async () => {
+    registerSyncHandler('auth-expired', async () => {
+      const error = new Error('Unauthorized');
+      (error as { status?: number }).status = 401;
+      throw error;
+    });
+    enqueueSync('alice', 'auth-job', 'auth-expired', {});
+    await flushSyncQueue('alice');
+    expect(pendingJobs('alice')).toHaveLength(1);
+    expect(deadLetterJobs('alice')).toHaveLength(0);
+  });
+
+  it('keeps FIFO order: a later job does not overtake one that is backing off', async () => {
+    const executed: string[] = [];
+    let failFirst = true;
+    registerSyncHandler('ordered', async (payload: unknown) => {
+      const name = (payload as { name: string }).name;
+      if (name === 'first' && failFirst) {
+        failFirst = false;
+        throw Object.assign(new Error('Bad Gateway'), { status: 502 });
+      }
+      executed.push(name);
+    });
+    enqueueSync('alice', 'a', 'ordered', { name: 'first' });
+    enqueueSync('alice', 'b', 'ordered', { name: 'second' });
+
+    await flushSyncQueue('alice');
+    expect(executed).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1100);
+    expect(executed).toEqual(['first', 'second']);
+  });
+
+  it('manual retry ignores the backoff', async () => {
+    let attempts = 0;
+    registerSyncHandler('manual', async () => {
+      attempts += 1;
+      if (attempts === 1) throw Object.assign(new Error('Service Unavailable'), { status: 503 });
+    });
+    enqueueSync('alice', 'manual-job', 'manual', {});
+    await flushSyncQueue('alice');
+    await flushSyncQueue('alice', { ignoreBackoff: true });
+    expect(attempts).toBe(2);
+    expect(pendingJobs('alice')).toHaveLength(0);
+  });
+
+  it('manual retry also retries a backing-off job behind one that succeeds', async () => {
+    const executed: string[] = [];
+    let failSecond = true;
+    registerSyncHandler('pair', async (payload: unknown) => {
+      const name = (payload as { name: string }).name;
+      if (name === 'second' && failSecond) {
+        failSecond = false;
+        throw Object.assign(new Error('Service Unavailable'), { status: 503 });
+      }
+      executed.push(name);
+    });
+    enqueueSync('alice', 'p2', 'pair', { name: 'second' });
+    await flushSyncQueue('alice');
+    enqueueSync('alice', 'p1', 'pair', { name: 'first' });
+    const queue = pendingJobs('alice');
+    localStorage.setItem('lumina.sync.unified.v1.alice', JSON.stringify([queue[1], queue[0]]));
+
+    await flushSyncQueue('alice', { ignoreBackoff: true });
+    expect(executed).toEqual(['first', 'second']);
+    expect(pendingJobs('alice')).toHaveLength(0);
+  });
+
+  it('restores dead letters ahead of jobs enqueued after them', async () => {
+    const seen: string[] = [];
+    let reject = true;
+    registerSyncHandler('ordered-dead', async (payload: unknown) => {
+      const name = (payload as { name: string }).name;
+      if (reject && name === 'complete') throw Object.assign(new Error('Bad Request'), { status: 400 });
+      seen.push(name);
+    });
+    enqueueSync('alice', 'session:g1', 'ordered-dead', { name: 'complete' });
+    await flushSyncQueue('alice');
+    Object.defineProperty(navigator, 'onLine', { configurable: true, value: false });
+    vi.setSystemTime(Date.now() + 1000);
+    enqueueSync('alice', 'session-after-complete:g1', 'ordered-dead', { name: 'after' });
+    Object.defineProperty(navigator, 'onLine', { configurable: true, value: true });
+    reject = false;
+    retryDeadLetters('alice');
+    await vi.runOnlyPendingTimersAsync();
+    expect(seen).toEqual(['complete', 'after']);
+  });
+
+  it('does not count a failure that happened because the device went offline', async () => {
+    registerSyncHandler('drops-offline', async () => {
+      Object.defineProperty(navigator, 'onLine', { configurable: true, value: false });
+      throw new Error('Failed to fetch');
+    });
+    enqueueSync('alice', 'offline-fail', 'drops-offline', {});
+    await flushSyncQueue('alice');
+    expect(pendingJobs('alice')[0].retryCount).toBe(0);
+  });
+
+  it('retrying dead letters keeps a newer pending job with the same id', async () => {
+    const seen: string[] = [];
+    let reject = true;
+    registerSyncHandler('snapshot', async (payload: unknown) => {
+      if (reject) throw Object.assign(new Error('Bad Request'), { status: 400 });
+      seen.push((payload as { v: string }).v);
+    });
+    enqueueSync('alice', 'session:g1', 'snapshot', { v: 'old' });
+    await flushSyncQueue('alice');
+    expect(deadLetterJobs('alice')).toHaveLength(1);
+
+    Object.defineProperty(navigator, 'onLine', { configurable: true, value: false });
+    enqueueSync('alice', 'session:g1', 'snapshot', { v: 'new' });
+    Object.defineProperty(navigator, 'onLine', { configurable: true, value: true });
+    reject = false;
+    retryDeadLetters('alice');
+    await vi.runOnlyPendingTimersAsync();
+    await flushSyncQueue('alice');
+
+    expect(seen).toEqual(['new']);
+    expect(deadLetterJobs('alice')).toHaveLength(0);
+  });
+
+  it('announces newly registered handlers so a waiting queue can flush', async () => {
+    const listener = vi.fn();
+    window.addEventListener('lumina:sync-handlers-changed', listener);
+    registerSyncHandler('late-a', async () => undefined);
+    registerSyncHandler('late-b', async () => undefined);
+    await Promise.resolve();
+    window.removeEventListener('lumina:sync-handlers-changed', listener);
+    expect(listener).toHaveBeenCalledTimes(1);
   });
 
   it('does not burn retry count when offline', async () => {
@@ -119,25 +247,20 @@ describe('OfflineSyncManager: Poison Pill Isolation & Resilience', () => {
     expect(deadLetterJobs('alice')).toHaveLength(0);
   });
 
-  it('migrates legacy lumina.sync.v1 and lumina.attempt-queue.v2 data smoothly', async () => {
-    // Setup legacy keys in localStorage
+  it('migrates legacy lumina.sync.v1 but leaves the live attempt buffer key alone', async () => {
     localStorage.setItem(
       'lumina.sync.v1.alice',
       JSON.stringify([{ id: 'legacy-sync-1', kind: 'legacy-kind', revision: 'rev-1', payload: { ok: true } }]),
     );
-    localStorage.setItem(
-      'lumina.attempt-queue.v2.alice',
-      JSON.stringify([{ vocabularyItemId: 'vocab-old', source: 'review', wasCorrect: true, elapsedMs: 100 }]),
-    );
+    const attempts = JSON.stringify([
+      { vocabularyItemId: 'vocab-old', source: 'review', wasCorrect: true, elapsedMs: 100 },
+    ]);
+    localStorage.setItem('lumina.attempt-queue.v2.alice', attempts);
 
     const jobs = pendingJobs('alice');
-    expect(jobs).toHaveLength(2);
-    expect(jobs.some((j) => j.id === 'legacy-sync-1')).toBe(true);
-    expect(jobs.some((j) => j.kind === 'batch_review_attempts')).toBe(true);
-
-    // Legacy keys should be cleared after migration
+    expect(jobs.map((j) => j.id)).toEqual(['legacy-sync-1']);
     expect(localStorage.getItem('lumina.sync.v1.alice')).toBeNull();
-    expect(localStorage.getItem('lumina.attempt-queue.v2.alice')).toBeNull();
+    expect(localStorage.getItem('lumina.attempt-queue.v2.alice')).toBe(attempts);
   });
 
   it('supports dead letter retry and clear operations', async () => {

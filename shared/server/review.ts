@@ -2,6 +2,7 @@ import { supabaseAdmin } from './supabase.ts';
 import { getUserReviewTimeZone } from './review-timezone.ts';
 import {
   FIRST_MEMORY_STATE,
+  getRoutineDayBounds,
   intervalForState,
   MAX_DAILY_REVIEW_WORDS,
   MemoryState,
@@ -9,6 +10,7 @@ import {
   planReviewBacklogRedistribution,
   ReviewBacklogRescheduleUpdate,
   resolveReviewState,
+  resolveReviewTimeZone,
   resolveRound2State,
   ReviewAttemptSource,
   ReviewEventSource,
@@ -17,7 +19,7 @@ import {
   sortDueReviewRows,
   toNextReviewAt,
   toResultType,
-  toReviewDateKey,
+  toRoutineDateKey,
 } from './review-domain.ts';
 
 export interface ReviewAttemptInput {
@@ -159,10 +161,6 @@ interface DueReviewRow {
 
 type ReviewScheduleStateRow = ReviewScheduleRow;
 
-interface FutureReviewStateRow {
-  next_review_at: string | null;
-}
-
 interface ReviewRoutineRow {
   id: string;
   main_learning_group_id: string | null;
@@ -172,35 +170,10 @@ interface ReviewRoutineRow {
 }
 
 const REVIEW_DAY_THRESHOLD = 50;
-const ROUTINE_DAY_RESET_HOUR = 5;
+const PAGE_SIZE = 1000;
 const ROUTINE_STEPS = ['review', 'round1', 'round2', 'round3'] as const;
 
 type RoutineStep = (typeof ROUTINE_STEPS)[number];
-
-function normalizeReviewTimeZone(value?: string | null) {
-  const candidate = value?.trim() || 'UTC';
-  try {
-    new Intl.DateTimeFormat('en-US', { timeZone: candidate }).format(new Date());
-    return candidate;
-  } catch {
-    return 'UTC';
-  }
-}
-
-function resolveReviewRoutineDate(timeZone?: string | null) {
-  const safeTimeZone = normalizeReviewTimeZone(timeZone);
-  const shifted = new Date(Date.now() - ROUTINE_DAY_RESET_HOUR * 60 * 60 * 1000);
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: safeTimeZone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).formatToParts(shifted);
-  const year = parts.find((part) => part.type === 'year')?.value ?? '0000';
-  const month = parts.find((part) => part.type === 'month')?.value ?? '01';
-  const day = parts.find((part) => part.type === 'day')?.value ?? '01';
-  return `${year}-${month}-${day}`;
-}
 
 function normalizeRoutineSteps(value: unknown): RoutineStep[] {
   if (!Array.isArray(value)) return [];
@@ -230,8 +203,8 @@ function isMissingRoutineTableError(error: { message?: string } | null | undefin
 }
 
 async function ensureReviewRoutine(userId: string, timeZone: string | null | undefined, startingDueCount: number) {
-  const safeTimeZone = normalizeReviewTimeZone(timeZone);
-  const localDate = resolveReviewRoutineDate(safeTimeZone);
+  const safeTimeZone = resolveReviewTimeZone(timeZone);
+  const localDate = toRoutineDateKey(new Date(), safeTimeZone);
   const existing = await supabaseAdmin
     .from('daily_routine_progress')
     .select('id, main_learning_group_id, step_order_json, completed_steps_json, status')
@@ -394,7 +367,7 @@ function isMissingRichVocabularySchemaError(error: { message?: string } | null |
   );
 }
 
-async function fetchRecordedAttemptTransition(input: ReviewAttemptInput, createdAt: string) {
+async function fetchRecordedAttemptTransition(input: MarkVocabularyUnknownInput, createdAt: string) {
   const { data, error } = await supabaseAdmin
     .from('review_events')
     .select('previous_state, next_state, source, was_correct, elapsed_ms, next_review_at')
@@ -431,40 +404,8 @@ export async function recordReviewAttempt(input: ReviewAttemptInput): Promise<Re
   const lastAssessedAt = existing?.last_assessed_at ? new Date(existing.last_assessed_at).getTime() : null;
   const incomingAssessedAt = now.getTime();
 
-  // Conflict handling: if DB has this exact attempt, replay its original transition.
   if (existing && lastAssessedAt === incomingAssessedAt) {
-    const recorded = await fetchRecordedAttemptTransition(input, now.toISOString());
-    if (recorded) {
-      const replayGraduated = recorded.previous_state !== 'mastered' && recorded.next_state === 'mastered';
-      return {
-        memoryState: existing.memory_state,
-        nextReviewAt: existing.next_review_at,
-        graduated: replayGraduated,
-        transition: {
-          from: recorded.previous_state,
-          to: recorded.next_state,
-          source: recorded.source,
-          result: toResultType(recorded.was_correct, normalizeElapsedMs(recorded.elapsed_ms ?? elapsedMs)),
-          graduated: replayGraduated,
-          nextReviewAt: recorded.next_review_at,
-        },
-      };
-    }
-
-    return {
-      memoryState: existing.memory_state,
-      nextReviewAt: existing.next_review_at,
-      graduated: false,
-      ignored: true,
-      transition: {
-        from: existing.memory_state,
-        to: existing.memory_state,
-        source: input.source,
-        result,
-        graduated: false,
-        nextReviewAt: existing.next_review_at,
-      },
-    };
+    return replayReviewAttempt(input, existing, now, input.source, input.wasCorrect, elapsedMs);
   }
 
   // If DB has a newer record, skip this stale attempt.
@@ -513,13 +454,14 @@ export async function recordReviewAttempt(input: ReviewAttemptInput): Promise<Re
       : scheduledReviewAt;
 
   const graduated = currentState !== 'mastered' && nextState === 'mastered';
-  const routineDate = toReviewDateKey(now, userTimeZone);
+  const routineDate = toRoutineDateKey(now, userTimeZone);
+  const learningGroupId = await resolveOwnedLearningGroupId(input);
 
   if (typeof (supabaseAdmin as { rpc?: unknown }).rpc === 'function') {
     const { data: rpcData, error: rpcError } = await supabaseAdmin.rpc('record_review_attempt_atomic', {
       p_user_id: input.userId,
       p_vocabulary_item_id: input.vocabularyItemId,
-      p_learning_group_id: input.learningGroupId ?? null,
+      p_learning_group_id: learningGroupId,
       p_source: input.source,
       p_was_correct: input.wasCorrect,
       p_elapsed_ms: elapsedMs,
@@ -597,10 +539,7 @@ export async function recordReviewAttempt(input: ReviewAttemptInput): Promise<Re
     throw new Error(`review_states upsert failed: ${upsertError.message}`);
   }
 
-  const { error: eventError } = await supabaseAdmin.from('review_events').insert({
-    user_id: input.userId,
-    vocabulary_item_id: input.vocabularyItemId,
-    learning_group_id: input.learningGroupId ?? null,
+  await persistReviewEventFallback({ ...input, learningGroupId }, userTimeZone, {
     source: input.source,
     was_correct: input.wasCorrect,
     elapsed_ms: elapsedMs,
@@ -608,21 +547,6 @@ export async function recordReviewAttempt(input: ReviewAttemptInput): Promise<Re
     next_state: nextState,
     next_review_at: nextReviewAt,
     created_at: now.toISOString(),
-  });
-
-  if (eventError) {
-    throw new Error(`review_events insert failed: ${eventError.message}`);
-  }
-
-  await recordDailyUserStatisticsFallback(supabaseAdmin, {
-    userId: input.userId,
-    routineDate,
-    source: input.source,
-    wasCorrect: input.wasCorrect,
-    assessedAt: now.toISOString(),
-    vocabularyItemId: input.vocabularyItemId,
-  }).catch((err: Error) => {
-    console.warn(`[Fallback] daily_user_statistics upsert error: ${err.message}`);
   });
 
   return {
@@ -662,6 +586,10 @@ export async function markVocabularyUnknown(input: MarkVocabularyUnknownInput): 
   const lastAssessedAt = existing?.last_assessed_at ? new Date(existing.last_assessed_at).getTime() : null;
   const incomingAssessedAt = now.getTime();
 
+  if (existing && lastAssessedAt === incomingAssessedAt) {
+    return replayReviewAttempt(input, existing, now, source, false, 0);
+  }
+
   if (existing?.last_assessed_at && lastAssessedAt !== null && lastAssessedAt > incomingAssessedAt) {
     const currentState = existing.memory_state;
     return {
@@ -687,13 +615,14 @@ export async function markVocabularyUnknown(input: MarkVocabularyUnknownInput): 
   ).toISOString();
 
   const userTimeZone = await getUserReviewTimeZone(input.userId);
-  const routineDate = toReviewDateKey(now, userTimeZone);
+  const routineDate = toRoutineDateKey(now, userTimeZone);
+  const learningGroupId = await resolveOwnedLearningGroupId(input);
 
   if (typeof (supabaseAdmin as { rpc?: unknown }).rpc === 'function') {
     const { data: rpcData, error: rpcError } = await supabaseAdmin.rpc('record_review_attempt_atomic', {
       p_user_id: input.userId,
       p_vocabulary_item_id: input.vocabularyItemId,
-      p_learning_group_id: input.learningGroupId ?? null,
+      p_learning_group_id: learningGroupId,
       p_source: source,
       p_was_correct: false,
       p_elapsed_ms: 0,
@@ -768,10 +697,7 @@ export async function markVocabularyUnknown(input: MarkVocabularyUnknownInput): 
     throw new Error(`review_states unknown mark failed: ${upsertError.message}`);
   }
 
-  const { error: eventError } = await supabaseAdmin.from('review_events').insert({
-    user_id: input.userId,
-    vocabulary_item_id: input.vocabularyItemId,
-    learning_group_id: input.learningGroupId ?? null,
+  await persistReviewEventFallback({ ...input, learningGroupId }, userTimeZone, {
     source,
     was_correct: false,
     elapsed_ms: 0,
@@ -779,21 +705,6 @@ export async function markVocabularyUnknown(input: MarkVocabularyUnknownInput): 
     next_state: nextState,
     next_review_at: nextReviewAt,
     created_at: assessedAt,
-  });
-
-  if (eventError) {
-    throw new Error(`review_events unknown mark failed: ${eventError.message}`);
-  }
-
-  await recordDailyUserStatisticsFallback(supabaseAdmin, {
-    userId: input.userId,
-    routineDate,
-    source,
-    wasCorrect: false,
-    assessedAt,
-    vocabularyItemId: input.vocabularyItemId,
-  }).catch((err: Error) => {
-    console.warn(`[Fallback] daily_user_statistics upsert error: ${err.message}`);
   });
 
   return {
@@ -928,19 +839,23 @@ export async function redistributeDueReviewBacklog(
   const now = options.now ?? new Date();
   const nowIso = now.toISOString();
 
-  const dueResult = await supabaseAdmin
-    .from('review_states')
-    .select(REVIEW_SCHEDULE_SELECT)
-    .eq('user_id', userId)
-    .not('next_review_at', 'is', null)
-    .neq('memory_state', 'mastered')
-    .lte('next_review_at', nowIso);
-
-  if (dueResult.error) {
-    throw new Error(`due review schedule query failed: ${dueResult.error.message}`);
+  const dueRows: ReviewScheduleStateRow[] = [];
+  for (let from = 0; ; from += PAGE_SIZE) {
+    const { data, error } = await supabaseAdmin
+      .from('review_states')
+      .select(REVIEW_SCHEDULE_SELECT)
+      .eq('user_id', userId)
+      .not('next_review_at', 'is', null)
+      .neq('memory_state', 'mastered')
+      .lte('next_review_at', nowIso)
+      .order('vocabulary_item_id')
+      .range(from, from + PAGE_SIZE - 1);
+    if (error) throw new Error(`due review schedule query failed: ${error.message}`);
+    const page = (data ?? []) as ReviewScheduleStateRow[];
+    dueRows.push(...page);
+    if (page.length < PAGE_SIZE) break;
   }
 
-  const dueRows = (dueResult.data ?? []) as ReviewScheduleStateRow[];
   if (dueRows.length <= MAX_DAILY_REVIEW_WORDS) {
     return {
       activeDueCount: dueRows.length,
@@ -948,19 +863,23 @@ export async function redistributeDueReviewBacklog(
     };
   }
 
-  const futureResult = await supabaseAdmin
-    .from('review_states')
-    .select('next_review_at')
-    .eq('user_id', userId)
-    .not('next_review_at', 'is', null)
-    .neq('memory_state', 'mastered')
-    .gt('next_review_at', nowIso);
-
-  if (futureResult.error) {
-    throw new Error(`future review schedule query failed: ${futureResult.error.message}`);
+  const futureRows: Array<{ next_review_at: string | null }> = [];
+  for (let from = 0; ; from += PAGE_SIZE) {
+    const { data, error } = await supabaseAdmin
+      .from('review_states')
+      .select('next_review_at')
+      .eq('user_id', userId)
+      .neq('memory_state', 'mastered')
+      .gt('next_review_at', nowIso)
+      .order('vocabulary_item_id')
+      .range(from, from + PAGE_SIZE - 1);
+    if (error) throw new Error(`future review schedule query failed: ${error.message}`);
+    const page = data ?? [];
+    futureRows.push(...page);
+    if (page.length < PAGE_SIZE) break;
   }
 
-  const plan = planReviewBacklogRedistribution(dueRows, (futureResult.data ?? []) as FutureReviewStateRow[], {
+  const plan = planReviewBacklogRedistribution(dueRows, futureRows, {
     now,
     timeZone: options.timeZone,
     dailyLimit: MAX_DAILY_REVIEW_WORDS,
@@ -1127,58 +1046,165 @@ function isMissingRpcError(error: { code?: string; message?: string } | null | u
   );
 }
 
-async function recordDailyUserStatisticsFallback(
-  client: typeof supabaseAdmin,
-  input: {
-    userId: string;
-    routineDate: string;
-    source: ReviewAttemptSource;
-    wasCorrect: boolean;
-    assessedAt: string;
-    vocabularyItemId: string;
-  },
-) {
-  let isFirstReviewForWordToday = false;
-  if (input.source === 'review') {
-    const { count, error } = await client
-      .from('review_events')
-      .select('id', { count: 'exact', head: true })
-      .eq('user_id', input.userId)
-      .eq('vocabulary_item_id', input.vocabularyItemId)
-      .eq('source', 'review')
-      .gte('created_at', `${input.routineDate}T00:00:00.000Z`)
-      .lte('created_at', `${input.routineDate}T23:59:59.999Z`);
-    if (!error && (count ?? 0) <= 1) {
-      isFirstReviewForWordToday = true;
-    }
+async function resolveOwnedLearningGroupId({ userId, learningGroupId }: MarkVocabularyUnknownInput) {
+  if (!learningGroupId) return null;
+  const { data, error } = await supabaseAdmin
+    .from('learning_groups')
+    .select('id')
+    .eq('id', learningGroupId)
+    .eq('user_id', userId)
+    .maybeSingle();
+  // PostgREST reports malformed UUIDs as invalid text representations.
+  if (error && error.code !== '22P02') {
+    throw new Error(`learning_groups ownership lookup failed: ${error.message}`);
   }
+  return data?.id ?? null;
+}
 
-  const { data: existing } = await client
-    .from('daily_user_statistics')
-    .select('review_word_count, attempt_count, correct_count')
-    .eq('user_id', input.userId)
-    .eq('date_key', input.routineDate)
-    .maybeSingle<{ review_word_count: number; attempt_count: number; correct_count: number }>();
-
-  if (existing) {
-    await client
-      .from('daily_user_statistics')
-      .update({
-        review_word_count: existing.review_word_count + (isFirstReviewForWordToday ? 1 : 0),
-        attempt_count: existing.attempt_count + 1,
-        correct_count: existing.correct_count + (input.wasCorrect ? 1 : 0),
-        updated_at: input.assessedAt,
-      })
-      .eq('user_id', input.userId)
-      .eq('date_key', input.routineDate);
+async function replayReviewAttempt(
+  input: MarkVocabularyUnknownInput,
+  state: ReviewStateRow,
+  now: Date,
+  source: ReviewAttemptSource,
+  wasCorrect: boolean,
+  elapsedMs: number,
+): Promise<ReviewAttemptResponse> {
+  const assessedAt = now.toISOString();
+  const recorded = await fetchRecordedAttemptTransition(input, assessedAt);
+  const timeZone = await getUserReviewTimeZone(input.userId);
+  if (recorded) {
+    await recordDailyUserStatisticsFallback(input.userId, now, timeZone);
   } else {
-    await client.from('daily_user_statistics').insert({
-      user_id: input.userId,
-      date_key: input.routineDate,
-      review_word_count: input.source === 'review' ? 1 : 0,
-      attempt_count: 1,
-      correct_count: input.wasCorrect ? 1 : 0,
-      updated_at: input.assessedAt,
+    // The earlier request committed the state but the original transition is unavailable.
+    const learningGroupId = await resolveOwnedLearningGroupId(input);
+    await persistReviewEventFallback({ ...input, learningGroupId }, timeZone, {
+      source,
+      was_correct: wasCorrect,
+      elapsed_ms: elapsedMs,
+      previous_state: state.memory_state,
+      next_state: state.memory_state,
+      next_review_at: state.next_review_at,
+      created_at: assessedAt,
     });
   }
+
+  const graduated = recorded != null && recorded.previous_state !== 'mastered' && recorded.next_state === 'mastered';
+  return {
+    memoryState: state.memory_state,
+    nextReviewAt: state.next_review_at,
+    graduated,
+    transition: {
+      from: recorded ? recorded.previous_state : state.memory_state,
+      to: recorded?.next_state ?? state.memory_state,
+      source: recorded?.source ?? source,
+      result: toResultType(recorded?.was_correct ?? wasCorrect, normalizeElapsedMs(recorded?.elapsed_ms ?? elapsedMs)),
+      graduated,
+      nextReviewAt: recorded ? recorded.next_review_at : state.next_review_at,
+    },
+  };
+}
+
+async function persistReviewEventFallback(
+  input: MarkVocabularyUnknownInput,
+  timeZone: string,
+  event: ReviewEventTransitionRow & { created_at: string },
+) {
+  // Retries and concurrent fallback requests use the same event ID for this assessment.
+  const key = JSON.stringify([input.userId, input.vocabularyItemId, event.created_at]);
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(key));
+  const hex = Array.from(new Uint8Array(digest, 0, 16), (byte) => byte.toString(16).padStart(2, '0')).join('');
+  const id = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-8${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20)}`;
+  const row = {
+    ...event,
+    id,
+    user_id: input.userId,
+    vocabulary_item_id: input.vocabularyItemId,
+    learning_group_id: input.learningGroupId ?? null,
+  };
+  let { error } = await supabaseAdmin.from('review_events').insert(row);
+  if (error?.code === '23503' && row.learning_group_id) {
+    ({ error } = await supabaseAdmin.from('review_events').insert({ ...row, learning_group_id: null }));
+  }
+  if (error && error.code !== '23505') {
+    throw new Error(`review_events insert failed: ${error.message}`);
+  }
+  await recordDailyUserStatisticsFallback(input.userId, new Date(event.created_at), timeZone);
+}
+
+async function recordDailyUserStatisticsFallback(userId: string, assessedAt: Date, timeZone: string) {
+  const routineDate = toRoutineDateKey(assessedAt, timeZone);
+  const { start, end } = getRoutineDayBounds(routineDate, timeZone);
+
+  for (let retry = 0; retry < 5; retry += 1) {
+    const { data: existing, error: lookupError } = await supabaseAdmin
+      .from('daily_user_statistics')
+      .select('review_word_count, attempt_count, correct_count')
+      .eq('user_id', userId)
+      .eq('date_key', routineDate)
+      .maybeSingle();
+    if (lookupError) {
+      throw new Error(`daily_user_statistics lookup failed: ${lookupError.message}`);
+    }
+
+    // Rebuild from the event log so replay after a failed stats write is idempotent.
+    const reviewedWords = new Set<string>();
+    let attemptCount = 0;
+    let correctCount = 0;
+    for (let from = 0; ; from += PAGE_SIZE) {
+      const { data, error } = await supabaseAdmin
+        .from('review_events')
+        .select('vocabulary_item_id, source, was_correct')
+        .eq('user_id', userId)
+        .in('source', ['review', 'round2', 'round3'])
+        .gte('created_at', start)
+        .lt('created_at', end)
+        .order('id')
+        .range(from, from + PAGE_SIZE - 1);
+      if (error) throw new Error(`daily review events lookup failed: ${error.message}`);
+      const events = data ?? [];
+      for (const event of events) {
+        if (event.source === 'review') reviewedWords.add(event.vocabulary_item_id);
+        if (event.was_correct) correctCount += 1;
+      }
+      attemptCount += events.length;
+      if (events.length < PAGE_SIZE) break;
+    }
+    const counts = {
+      review_word_count: reviewedWords.size,
+      attempt_count: attemptCount,
+      correct_count: correctCount,
+    };
+
+    if (!existing) {
+      const { error } = await supabaseAdmin.from('daily_user_statistics').insert({
+        user_id: userId,
+        date_key: routineDate,
+        ...counts,
+      });
+      if (!error) return;
+      if (error.code !== '23505') throw new Error(`daily_user_statistics insert failed: ${error.message}`);
+      continue;
+    }
+
+    if (
+      existing.review_word_count === counts.review_word_count &&
+      existing.attempt_count === counts.attempt_count &&
+      existing.correct_count === counts.correct_count
+    ) {
+      return;
+    }
+    const { data: updated, error } = await supabaseAdmin
+      .from('daily_user_statistics')
+      .update({ ...counts, updated_at: new Date().toISOString() })
+      .eq('user_id', userId)
+      .eq('date_key', routineDate)
+      .eq('review_word_count', existing.review_word_count)
+      .eq('attempt_count', existing.attempt_count)
+      .eq('correct_count', existing.correct_count)
+      .select('date_key');
+    if (error) throw new Error(`daily_user_statistics update failed: ${error.message}`);
+    if (updated?.length) return;
+  }
+
+  throw new Error('daily_user_statistics changed concurrently after five attempts.');
 }

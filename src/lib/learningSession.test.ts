@@ -359,6 +359,32 @@ describe('learning session domain', () => {
     expect(reconciledComplete.completedAt).toBe('2026-04-18T00:10:00.000Z');
   });
 
+  it('preserves round 3 indices and requeued words when attempt history is behind', () => {
+    const stored = {
+      ...createInitialLearningSession('g-requeued', words, 'round3'),
+      queueWordIds: ['w1', 'w2', 'w3', 'w1'],
+      currentIndex: 3,
+      passedQueueIndices: [1, 2],
+    };
+
+    expect(reconcileSessionWithRound2History(stored, words, { correctWordIds: ['w2'] })).toEqual(stored);
+  });
+
+  it('advances round 3 within the stored queue when history includes the current card', () => {
+    const stored = {
+      ...createInitialLearningSession('g-ahead', words, 'round3'),
+      queueWordIds: ['w1', 'w2', 'w3', 'w1'],
+      currentIndex: 1,
+      passedQueueIndices: [],
+    };
+
+    expect(reconcileSessionWithRound2History(stored, words, { correctWordIds: ['w2', 'w3'] })).toMatchObject({
+      queueWordIds: stored.queueWordIds,
+      currentIndex: 3,
+      passedQueueIndices: [1, 2],
+    });
+  });
+
   it('only discards words the user actually reached in an official learning group', () => {
     expect(
       resolveActuallyLearnedWordIds({

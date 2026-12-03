@@ -1,3 +1,4 @@
+import { getEnv, keepAliveInEdgeRuntime } from '../runtime.ts';
 import {
   enrichWordLite,
   enrichWords,
@@ -509,7 +510,11 @@ async function toLiteVocabularyResult(item: VocabularyItemRow): Promise<LiteVoca
   };
 }
 
-export async function ensureLiteVocabularyEntry(word: string, source = 'reading_popup'): Promise<LiteVocabularyResult> {
+export async function ensureLiteVocabularyEntry(
+  word: string,
+  source = 'reading_popup',
+  beforeEnrich?: (wordCount: number) => void,
+): Promise<LiteVocabularyResult> {
   const normalizedRequestedWord = sanitizeLookupWord(word);
   if (!normalizedRequestedWord) {
     throw new Error('Missing word');
@@ -523,6 +528,7 @@ export async function ensureLiteVocabularyEntry(word: string, source = 'reading_
   const liteResult = await enrichWordLite(normalizedRequestedWord, {
     source,
     enrichmentType: 'lite',
+    beforeEnrich,
   });
   const canonicalWord = normalizeWordKey(liteResult.word || normalizedRequestedWord);
   const requestedForm = normalizedRequestedWord !== canonicalWord ? normalizedRequestedWord : '';
@@ -568,6 +574,7 @@ export async function ensureLiteVocabularyEntry(word: string, source = 'reading_
 export async function lemmatizeVocabularyWord(
   word: string,
   source = 'import_lemmatize',
+  beforeEnrich?: (wordCount: number) => void,
 ): Promise<LiteVocabularyResult> {
   const normalizedRequestedWord = sanitizeLookupWord(word);
   if (!normalizedRequestedWord) {
@@ -582,6 +589,7 @@ export async function lemmatizeVocabularyWord(
   const liteResult = await enrichWordLite(normalizedRequestedWord, {
     source,
     enrichmentType: 'lite',
+    beforeEnrich,
   });
 
   return persistLiteVocabularyResult(normalizedRequestedWord, liteResult);
@@ -635,6 +643,7 @@ async function persistLiteVocabularyResult(
 export async function lemmatizeVocabularyWords(
   words: string[],
   source = 'import_lemmatize',
+  beforeEnrich?: (wordCount: number) => void,
 ): Promise<LiteVocabularyResult[]> {
   const normalizedWords = words.map(sanitizeLookupWord).filter(Boolean);
   if (normalizedWords.length === 0) return [];
@@ -658,6 +667,7 @@ export async function lemmatizeVocabularyWords(
     const liteResults = await enrichWordsLite(uniqueMissingWords, {
       source,
       enrichmentType: 'lite',
+      beforeEnrich,
     });
     const liteResultByWord = new Map(uniqueMissingWords.map((word, index) => [word, liteResults[index]]));
     const persistedResultByWord = new Map<string, LiteVocabularyResult>();
@@ -1047,16 +1057,7 @@ async function replaceFullVocabularyChildren(vocabularyItemId: string, entry: Ge
   }
 }
 
-async function enrichVocabularyItemToFull(vocabularyItemId: string, source = 'reading_popup') {
-  const item = await fetchVocabularyItemById(vocabularyItemId);
-  if (!item) {
-    throw new Error(`Vocabulary item not found: ${vocabularyItemId}`);
-  }
-
-  if (item.enrichment_level !== 'lite') {
-    return;
-  }
-
+async function enrichVocabularyItemToFull(item: VocabularyItemRow, source: string) {
   const startedAt = Date.now();
   logger.info('[full-enrich] start', {
     vocabulary_item_id: item.id,
@@ -1097,7 +1098,11 @@ async function enrichVocabularyItemToFull(vocabularyItemId: string, source = 're
   });
 }
 
-function queueFullEnrichmentForItem(item: VocabularyItemRow, source = 'reading_popup'): FullEnrichmentQueueResult {
+function queueFullEnrichmentForItem(
+  item: VocabularyItemRow,
+  source = 'reading_popup',
+  beforeEnrich?: (wordCount: number) => void,
+): FullEnrichmentQueueResult {
   if (item.enrichment_level !== 'lite') {
     return {
       queued: false,
@@ -1116,7 +1121,8 @@ function queueFullEnrichmentForItem(item: VocabularyItemRow, source = 'reading_p
     };
   }
 
-  const task = enrichVocabularyItemToFull(item.id, source)
+  if (beforeEnrich && getEnv('GEMINI_API_KEY')) beforeEnrich(1);
+  const task = enrichVocabularyItemToFull(item, source)
     .catch((error) => {
       logger.error('[full-enrich] failed', error, {
         vocabulary_item_id: item.id,
@@ -1129,6 +1135,7 @@ function queueFullEnrichmentForItem(item: VocabularyItemRow, source = 'reading_p
     });
 
   fullEnrichmentInflight.set(item.id, task);
+  keepAliveInEdgeRuntime(task);
 
   return {
     queued: true,
@@ -1152,11 +1159,12 @@ export async function queueFullEnrichmentForVocabularyItemId(
 export async function queueFullEnrichmentForWord(
   word: string,
   source = 'manual_api',
+  beforeEnrich?: (wordCount: number) => void,
 ): Promise<FullEnrichmentQueueResult> {
   const item = await resolveExistingVocabularyItem(word);
   if (!item) {
     return { queued: false, word: sanitizeLookupWord(word), reason: 'not_found' };
   }
 
-  return queueFullEnrichmentForItem(item, source);
+  return queueFullEnrichmentForItem(item, source, beforeEnrich);
 }

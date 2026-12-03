@@ -17,6 +17,16 @@ export const UpdatePasswordSchema = z.object({
 
 export const ResetPasswordSchema = z.object({
   email: z.string().trim().min(1, '请输入邮箱。'),
+  redirectTo: z.string().max(2048).optional(),
+  codeChallenge: z
+    .string()
+    .regex(/^[A-Za-z0-9_-]{43}$/)
+    .optional(),
+});
+
+export const RecoveryExchangeSchema = z.object({
+  code: z.string().min(1).max(1024),
+  codeVerifier: z.string().regex(/^[A-Za-z0-9._~-]{43,128}$/),
 });
 
 export type SignInInput = z.infer<typeof SignInSchema>;

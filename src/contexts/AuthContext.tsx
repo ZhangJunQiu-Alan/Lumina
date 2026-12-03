@@ -10,6 +10,7 @@ interface AuthContextValue {
   isAuthenticated: boolean;
   isAuthLoading: boolean;
   isPasswordRecovery: boolean;
+  passwordRecoveryError: Error | null;
   signInWithGoogle: (nextPath?: string) => Promise<void>;
   signInWithPassword: (email: string, password: string) => Promise<void>;
   signUpWithPassword: (input: {
@@ -33,16 +34,6 @@ function buildAuthRedirect(nextPath?: string) {
   return redirectUrl.toString();
 }
 
-function hasPasswordRecoveryMarker() {
-  if (typeof window === 'undefined') return false;
-
-  const searchParams = new URLSearchParams(window.location.search);
-  const hashParams = new URLSearchParams(
-    window.location.hash.startsWith('#') ? window.location.hash.slice(1) : window.location.hash,
-  );
-  return searchParams.get('type') === 'recovery' || hashParams.get('type') === 'recovery';
-}
-
 function canReuseUser(current: User | null, next: User | null) {
   if (!current || !next) return current === next;
 
@@ -57,7 +48,8 @@ export function AuthProvider({ children }: PropsWithChildren) {
   const [session, setSession] = useState<Session | null>(null);
   const [user, setUser] = useState<User | null>(null);
   const [isAuthLoading, setIsAuthLoading] = useState(true);
-  const [isPasswordRecovery, setIsPasswordRecovery] = useState(() => hasPasswordRecoveryMarker());
+  const [isPasswordRecovery, setIsPasswordRecovery] = useState(false);
+  const [passwordRecoveryError, setPasswordRecoveryError] = useState<Error | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -71,11 +63,12 @@ export function AuthProvider({ children }: PropsWithChildren) {
       setUser((current) => (canReuseUser(current, nextUser) ? current : nextUser));
       setIsAuthLoading(false);
 
-      if (event === 'PASSWORD_RECOVERY' || hasPasswordRecoveryMarker()) {
+      if (event === 'PASSWORD_RECOVERY') {
         setIsPasswordRecovery(true);
-      } else if (event === 'SIGNED_OUT') {
+        setPasswordRecoveryError(null);
+      } else if (event === 'SIGNED_OUT' || event === 'SIGNED_IN') {
         setIsPasswordRecovery(false);
-        setObservabilityUser(null);
+        setPasswordRecoveryError(null);
       }
     });
 
@@ -85,6 +78,9 @@ export function AuthProvider({ children }: PropsWithChildren) {
       }
       if (!active) return;
 
+      if (error && 'code' in error && error.code === 'invalid_recovery_link') {
+        setPasswordRecoveryError(error);
+      }
       setSession(data.session ?? null);
       const nextUser = data.session?.user ?? null;
       setObservabilityUser(nextUser ? { id: nextUser.id, email: nextUser.email } : null);
@@ -105,6 +101,7 @@ export function AuthProvider({ children }: PropsWithChildren) {
       isAuthenticated: Boolean(session?.user),
       isAuthLoading,
       isPasswordRecovery,
+      passwordRecoveryError,
       async signInWithGoogle(nextPath) {
         if (!isGoogleAuthEnabled) {
           throw new Error('Google 登录暂未配置，请先使用邮箱登录。');
@@ -140,8 +137,11 @@ export function AuthProvider({ children }: PropsWithChildren) {
         return { requiresEmailConfirmation: !data.session };
       },
       async requestPasswordReset(email, nextPath) {
+        const redirectUrl = new URL(buildAuthRedirect(nextPath));
+        // Marks the callback as a password reset, so other /auth?code= callbacks are not mistaken for one.
+        redirectUrl.searchParams.set('type', 'recovery');
         const { error } = await supabase.auth.resetPasswordForEmail(email, {
-          redirectTo: buildAuthRedirect(nextPath),
+          redirectTo: redirectUrl.toString(),
         });
         if (error) throw error;
       },
@@ -165,7 +165,7 @@ export function AuthProvider({ children }: PropsWithChildren) {
         if (error) throw error;
       },
     }),
-    [isAuthLoading, isPasswordRecovery, session, user],
+    [isAuthLoading, isPasswordRecovery, passwordRecoveryError, session, user],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

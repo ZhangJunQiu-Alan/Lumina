@@ -84,6 +84,7 @@ async function generateGeminiJsonText(options: GeminiGenerateOptions) {
 }
 
 export interface GeminiCallOptions {
+  beforeEnrich?: (wordCount: number) => void;
   source?: string;
   enrichmentType?: 'lite' | 'batch' | 'full' | 'forms_only';
 }
@@ -747,6 +748,8 @@ export async function enrichWordLite(
 ): Promise<LiteEnrichResult> {
   const loggedWord = sanitizeWordInput(word);
 
+  if (GEMINI_API_KEY && retryCount === 0) options.beforeEnrich?.(1);
+
   try {
     const result = await enrichWordLiteOnce(word);
     logGeminiCallSuccess({
@@ -999,6 +1002,7 @@ async function enrichWordsLiteResilient(
 
 export async function enrichWordsLite(words: string[], options: GeminiCallOptions = {}): Promise<LiteEnrichResult[]> {
   const cleanedWords = words.map(sanitizeWordInput).filter(Boolean);
+  if (GEMINI_API_KEY && cleanedWords.length > 0) options.beforeEnrich?.(cleanedWords.length);
   const chunks = chunkWords(cleanedWords, DEFAULT_LITE_ENRICH_BATCH_SIZE);
   const chunkResults = await mapWithConcurrency(chunks, DEFAULT_LITE_ENRICH_MAX_CONCURRENCY, (chunk, index) => {
     logger.info('[enrichWordsLite] chunk start', {
@@ -1181,6 +1185,7 @@ async function enrichWordsResilient(
 
 export async function enrichWords(words: string[], options: GeminiCallOptions = {}): Promise<GeminiWordResult[]> {
   const cleanedWords = words.map(sanitizeWordInput).filter(Boolean);
+  if (GEMINI_API_KEY && cleanedWords.length > 0) options.beforeEnrich?.(cleanedWords.length);
   const chunks = chunkWords(cleanedWords, DEFAULT_ENRICH_CHUNK_SIZE);
   const chunkResults = await mapWithConcurrency(chunks, DEFAULT_ENRICH_MAX_CONCURRENCY, (chunk, index) => {
     logger.info('[enrichWords] chunk start', {

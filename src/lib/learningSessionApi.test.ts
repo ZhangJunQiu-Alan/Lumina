@@ -11,6 +11,7 @@ const state = vi.hoisted(() => ({
   flush: vi.fn(async () => {}),
   enqueue: vi.fn(),
   rpc: vi.fn(),
+  pending: [] as Array<{ id: string; kind: string; payload?: unknown }>,
 }));
 
 vi.mock('./supabase', () => ({
@@ -32,7 +33,7 @@ vi.mock('./syncQueue', () => ({
     state.handlers.set(kind, handler),
   enqueueSync: state.enqueue,
   flushSyncQueue: state.flush,
-  pendingJobs: () => [],
+  pendingJobs: () => state.pending,
 }));
 
 import {
@@ -64,6 +65,7 @@ beforeEach(() => {
   state.update.mockClear();
   state.enqueue.mockClear();
   state.flush.mockReset().mockResolvedValue();
+  state.pending = [];
 });
 
 describe('completed learning sessions', () => {
@@ -81,6 +83,9 @@ describe('completed learning sessions', () => {
       }),
     );
     let finished = false;
+    state.pending = [
+      { id: 'session:g1', kind: 'session-clear', payload: { groupId: 'g1', options: { markCompleted: true } } },
+    ];
     const clearing = clearLearningGroupSession('alice', 'g1', { markCompleted: true }).then(() => {
       finished = true;
     });
@@ -90,6 +95,32 @@ describe('completed learning sessions', () => {
     release();
     await clearing;
     expect(finished).toBe(true);
+  });
+
+  it('queues a completed-group snapshot behind a completion that has not synced yet', async () => {
+    state.pending = [{ id: 'session:g1', kind: 'group-complete-atomic' }];
+    await persistLearningGroupSession('alice', { ...session, groupCompleted: true, round: 'article' });
+    expect(state.enqueue).toHaveBeenCalledWith(
+      'alice',
+      'session-after-complete:g1',
+      'learning-session',
+      expect.objectContaining({ groupCompleted: true }),
+    );
+  });
+
+  it('shrinks the cached words once the completion reaches the server', async () => {
+    cacheLearningRecovery('alice', 'g1', {
+      groupTitle: 't',
+      words: [{ id: 'w1' } as never],
+      session: null,
+      completed: true,
+    });
+    state.rpc.mockResolvedValue({ data: null, error: null });
+    await state.handlers.get('group-complete-atomic')!(
+      { groupId: 'g1', wordIds: ['w1'], timeZone: 'UTC', localDate: '2026-12-03', completedAt: 'x' },
+      'alice',
+    );
+    expect(readLearningRecovery('alice', 'g1')).toMatchObject({ completed: true, words: [] });
   });
 
   it('does not replace a local completion with the last unfinished snapshot', async () => {

@@ -2,7 +2,14 @@ import { Hono } from 'hono';
 import type { AppEnv } from '../types.ts';
 import { requireAuth } from '../middleware/auth.ts';
 import { validateJson } from '../middleware/validator.ts';
-import { ResetPasswordSchema, SignInSchema, SignUpSchema, UpdatePasswordSchema } from '../schemas/auth.ts';
+import {
+  RecoveryExchangeSchema,
+  ResetPasswordSchema,
+  SignInSchema,
+  SignUpSchema,
+  UpdatePasswordSchema,
+} from '../schemas/auth.ts';
+import { resolveAllowedOrigins } from '../middleware/cors.ts';
 import {
   authenticateLocalUser,
   createLocalUser,
@@ -110,7 +117,7 @@ authRouter.post('/sign-in', validateJson(SignInSchema, '请输入邮箱和密码
       const session = await authenticateLocalUser(email, password);
       return c.json({ session });
     } catch {
-      return c.json({ error: '邮箱或密码不正确。' }, 401);
+      return c.json({ error: '邮箱或密码不正确。', code: 'invalid_credentials' }, 401);
     }
   }
 
@@ -119,15 +126,31 @@ authRouter.post('/sign-in', validateJson(SignInSchema, '请输入邮箱和密码
       method: 'POST',
       body: JSON.stringify({ email, password }),
     });
-    const { payload } = await readSupabaseAuthResponse(authResponse);
-    if (!authResponse.ok || typeof payload.access_token !== 'string' || typeof payload.user !== 'object') {
-      return c.json({ error: '邮箱或密码不正确。' }, 401);
+    const { payload, message } = await readSupabaseAuthResponse(authResponse);
+    if (!authResponse.ok) {
+      if (
+        authResponse.status === 429 ||
+        payload.error_code === 'over_request_rate_limit' ||
+        payload.error_code === 'over_email_send_rate_limit'
+      ) {
+        return c.json({ error: '尝试次数过多。', code: 'rate_limited' }, 429);
+      }
+      if (payload.error_code === 'email_not_confirmed' || message.toLowerCase() === 'email not confirmed') {
+        return c.json({ error: '邮箱尚未验证。', code: 'email_not_confirmed' }, 401);
+      }
+      if (payload.error_code === 'invalid_credentials' || message.toLowerCase() === 'invalid login credentials') {
+        return c.json({ error: '邮箱或密码不正确。', code: 'invalid_credentials' }, 401);
+      }
+      return c.json({ error: 'Authentication failed.', code: 'authentication_failed' }, 502);
+    }
+    if (typeof payload.access_token !== 'string' || !payload.user || typeof payload.user !== 'object') {
+      return c.json({ error: 'Authentication failed.', code: 'authentication_failed' }, 502);
     }
 
     return c.json({ session: payload });
   } catch (e) {
     logger.error('API Error: /api/auth/sign-in', e);
-    return c.json({ error: 'Authentication failed.' }, 500);
+    return c.json({ error: 'Authentication failed.', code: 'authentication_failed' }, 500);
   }
 });
 
@@ -202,12 +225,33 @@ authRouter.post('/reset-password', validateJson(ResetPasswordSchema, '请输入�
     });
   }
 
-  const { email } = c.req.valid('json');
+  const { email, redirectTo, codeChallenge } = c.req.valid('json');
+  const allowedOrigins = resolveAllowedOrigins();
+  const origin = c.req.header('Origin');
+  const defaultOrigin =
+    (origin && allowedOrigins.has(origin) && origin) || getEnv('APP_ORIGIN')?.trim() || 'https://lumina.college';
+  const redirect = URL.parse(redirectTo ?? '/auth', defaultOrigin);
+  if (
+    !redirect ||
+    (redirect.protocol !== 'http:' && redirect.protocol !== 'https:') ||
+    !allowedOrigins.has(redirect.origin) ||
+    (origin && redirect.origin !== origin) ||
+    redirect.pathname !== '/auth' ||
+    redirect.username ||
+    redirect.password ||
+    redirect.hash
+  ) {
+    return c.json({ error: 'Invalid password recovery redirect.' }, 400);
+  }
 
   try {
-    const authResponse = await supabaseAuthRequest('/recover', {
+    const query = new URLSearchParams({ redirect_to: redirect.toString() });
+    const authResponse = await supabaseAuthRequest(`/recover?${query}`, {
       method: 'POST',
-      body: JSON.stringify({ email }),
+      body: JSON.stringify({
+        email,
+        ...(codeChallenge ? { code_challenge: codeChallenge, code_challenge_method: 's256' } : {}),
+      }),
     });
     const { message } = await readSupabaseAuthResponse(authResponse);
     if (!authResponse.ok) {
@@ -217,6 +261,22 @@ authRouter.post('/reset-password', validateJson(ResetPasswordSchema, '请输入�
   } catch (e) {
     logger.error('API Error: /api/auth/reset-password', e);
     return c.json({ error: 'Password reset request failed.' }, 500);
+  }
+});
+
+authRouter.post('/recovery-exchange', validateJson(RecoveryExchangeSchema), async (c) => {
+  const { code, codeVerifier } = c.req.valid('json');
+  try {
+    const response = await supabaseAuthRequest('/token?grant_type=pkce', {
+      method: 'POST',
+      body: JSON.stringify({ auth_code: code, code_verifier: codeVerifier }),
+    });
+    const { payload } = await readSupabaseAuthResponse(response);
+    if (!response.ok) return c.json({ error: 'Invalid or expired recovery link.' }, 400);
+    return c.json({ session: payload });
+  } catch (error) {
+    logger.error('API Error: /api/auth/recovery-exchange', error);
+    return c.json({ error: 'Password recovery request failed.' }, 500);
   }
 });
 

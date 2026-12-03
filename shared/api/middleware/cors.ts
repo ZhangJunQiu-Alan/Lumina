@@ -15,7 +15,7 @@ const defaultAllowedOrigins = [
   'https://lumina.college',
 ];
 
-function resolveAllowedOrigins(): Set<string> {
+export function resolveAllowedOrigins(): Set<string> {
   const env =
     typeof process !== 'undefined' && process.env ? process.env : ((globalThis as any).Deno?.env?.toObject() ?? {});
   const appOrigin = env.APP_ORIGIN?.trim();

@@ -35,6 +35,7 @@ export default defineConfig({
     env: {
       VITE_SUPABASE_URL: 'https://e2e.supabase.test',
       VITE_SUPABASE_PUBLISHABLE_KEY: 'e2e-publishable-key',
+      VITE_IELTS_PRACTICE_ENABLED: 'true',
     },
   },
 });

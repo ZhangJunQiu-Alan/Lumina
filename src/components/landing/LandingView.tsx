@@ -1,5 +1,6 @@
 import './landing.css';
 import { useState } from 'react';
+import { IELTS_PRACTICE_ENABLED } from '../../lib/aiFeatures';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   ArrowRight,
@@ -457,14 +458,19 @@ export const LandingView = () => {
                 </span>
                 <div>
                   <h2>IELTS 在线练习</h2>
-                  <p>学术阅读练习与限时作答</p>
+                  <p>{IELTS_PRACTICE_ENABLED ? '学术阅读练习与限时作答' : '暂未开放'}</p>
                 </div>
               </div>
               <div className="landing-ielts-list">
                 {ieltsRows.map((item) => {
                   const Icon = item.icon;
                   return (
-                    <button key={item.title} type="button" onClick={() => navigate(ieltsTarget)}>
+                    <button
+                      key={item.title}
+                      type="button"
+                      disabled={!IELTS_PRACTICE_ENABLED}
+                      onClick={() => navigate(ieltsTarget)}
+                    >
                       <span>
                         <Icon className="h-5 w-5" />
                       </span>
@@ -596,33 +602,35 @@ export const LandingView = () => {
           </div>
         </section>
 
-        <section className="landing-practice-section" aria-labelledby="landing-practice-title">
-          <div className="landing-section-copy">
-            <p>IELTS 备考专区</p>
-            <h2 id="landing-practice-title">查看阅读练习、得分与答题记录。</h2>
-            <span>选择套题开始练习，提交后查看答案、正确率和用时。雅思首页汇总已完成练习与题型表现。</span>
-          </div>
+        {IELTS_PRACTICE_ENABLED && (
+          <section className="landing-practice-section" aria-labelledby="landing-practice-title">
+            <div className="landing-section-copy">
+              <p>IELTS 备考专区</p>
+              <h2 id="landing-practice-title">查看阅读练习、得分与答题记录。</h2>
+              <span>选择套题开始练习，提交后查看答案、正确率和用时。雅思首页汇总已完成练习与题型表现。</span>
+            </div>
 
-          <div className="landing-practice-grid">
-            {ieltsDetailItems.map((item) => {
-              const Icon = item.icon;
-              return (
-                <article key={item.title} className="landing-practice-card">
-                  <span>
-                    <Icon className="h-6 w-6" />
-                  </span>
-                  <h3>{item.title}</h3>
-                  <p>{item.text}</p>
-                </article>
-              );
-            })}
-          </div>
+            <div className="landing-practice-grid">
+              {ieltsDetailItems.map((item) => {
+                const Icon = item.icon;
+                return (
+                  <article key={item.title} className="landing-practice-card">
+                    <span>
+                      <Icon className="h-6 w-6" />
+                    </span>
+                    <h3>{item.title}</h3>
+                    <p>{item.text}</p>
+                  </article>
+                );
+              })}
+            </div>
 
-          <button type="button" className="landing-inline-cta" onClick={() => navigate(ieltsTarget)}>
-            进入 IELTS 练习
-            <ChevronRight className="h-4 w-4" />
-          </button>
-        </section>
+            <button type="button" className="landing-inline-cta" onClick={() => navigate(ieltsTarget)}>
+              进入 IELTS 练习
+              <ChevronRight className="h-4 w-4" />
+            </button>
+          </section>
+        )}
 
         <section className="landing-bank-detail" aria-labelledby="landing-bank-title">
           <div className="landing-section-copy">

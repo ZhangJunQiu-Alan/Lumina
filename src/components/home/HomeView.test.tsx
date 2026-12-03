@@ -84,6 +84,7 @@ function makeStats(overrides: Partial<UserStats> = {}): UserStats {
 function renderHomeView(props: Partial<Parameters<typeof HomeView>[0]> = {}) {
   return render(
     <HomeView
+      userId="alice"
       stats={makeStats()}
       onSelectOrbitDate={vi.fn()}
       onStart={vi.fn()}
@@ -116,11 +117,31 @@ describe('HomeView official library selection', () => {
   });
 
   it('lets an explicit requested official library override the stored selection', () => {
-    window.localStorage.setItem(SELECTED_OFFICIAL_LIBRARY_STORAGE_KEY, 'cet6-vocab');
+    window.localStorage.setItem(`${SELECTED_OFFICIAL_LIBRARY_STORAGE_KEY}.alice`, 'cet6-vocab');
 
     renderHomeView({ requestedOfficialLibraryId: 'ielts-vocab' });
 
     expect(screen.getByRole('button', { name: '雅思词汇真经' })).toBeInTheDocument();
+  });
+
+  it('isolates the selected library and study mode by user', () => {
+    window.localStorage.setItem(SELECTED_OFFICIAL_LIBRARY_STORAGE_KEY, 'cet6-vocab');
+    window.localStorage.setItem('lumina.home.officialStudyMode.v1', JSON.stringify({ global: 'shuffle' }));
+    const alice = renderHomeView();
+    fireEvent.click(screen.getByRole('button', { name: '雅思词汇真经' }));
+    fireEvent.click(screen.getByRole('option', { name: '六级词汇' }));
+    fireEvent.click(screen.getByRole('button', { name: '顺序' }));
+    fireEvent.click(screen.getByRole('option', { name: '乱序' }));
+    alice.unmount();
+
+    const bob = renderHomeView({ userId: 'bob' });
+    expect(screen.getByRole('button', { name: '雅思词汇真经' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '顺序' })).toBeInTheDocument();
+    bob.unmount();
+
+    renderHomeView();
+    expect(screen.getByRole('button', { name: '六级词汇' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '乱序' })).toBeInTheDocument();
   });
 
   it('shows a start label and starts the selected official library when one is available', () => {

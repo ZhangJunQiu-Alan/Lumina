@@ -399,6 +399,24 @@ export function useHomeStats({
     void fetchStats({ preferCache: true });
   }, [fetchStats]);
 
+  // Learning progress reaches the server through the offline queue after navigation already
+  // refreshed home; refetch once queued jobs actually land so home never caches stale progress.
+  useEffect(() => {
+    if (!user) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const onJobDone = () => {
+      markHomeOverviewDirty();
+      if (!isHomeRoute) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => void fetchStats({ preferCache: true }), 500);
+    };
+    window.addEventListener('lumina:sync-job-done', onJobDone);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener('lumina:sync-job-done', onJobDone);
+    };
+  }, [fetchStats, isHomeRoute, markHomeOverviewDirty, user]);
+
   useEffect(() => {
     if (!user || !isHomeRoute) return;
     let timer: ReturnType<typeof setTimeout>;

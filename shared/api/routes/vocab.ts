@@ -1,7 +1,8 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
+import { HTTPException } from 'hono/http-exception';
 import type { AppEnv } from '../types.ts';
 import { requireAuth } from '../middleware/auth.ts';
-import { requireAiContentFeatures, requireExpensiveQuota } from '../middleware/rateLimit.ts';
+import { checkExpensiveQuota, requireAiContentFeatures, requireExpensiveQuota } from '../middleware/rateLimit.ts';
 import { validateJson } from '../middleware/validator.ts';
 import {
   VocabArticleSchema,
@@ -32,21 +33,18 @@ import {
   reportVocabularyIssue,
   type VocabularySourceType,
 } from '../../server/vocab.ts';
-import { countStringArray } from '../../expensiveRateLimit.ts';
 import { logger } from '../../server/logger.ts';
 
 export const vocabRouter = new Hono<AppEnv>();
 
 vocabRouter.use('*', requireAuth);
 
-const aiVocabQuota = requireExpensiveQuota('ai_vocab', async (c) => {
-  const body = await c.req.raw
-    .clone()
-    .json()
-    .catch(() => ({}));
-  return countStringArray(body?.words);
-});
-const aiVocabSingleQuota = requireExpensiveQuota('ai_vocab');
+function chargeVocabularyQuota(c: Context<AppEnv>) {
+  return (wordCount: number) => {
+    const rejection = checkExpensiveQuota(c, 'ai_vocab', wordCount);
+    if (rejection) throw new HTTPException(429, { res: rejection });
+  };
+}
 const aiArticleQuota = requireExpensiveQuota('ai_article');
 
 function resolveGeminiSource(value: unknown, fallback: string) {
@@ -63,7 +61,6 @@ function resolveVocabularySourceType(value: unknown): VocabularySourceType {
 vocabRouter.post(
   '/enrich',
   requireAiContentFeatures,
-  aiVocabQuota,
   validateJson(VocabEnrichSchema, 'Missing words array'),
   async (c) => {
     const { words, source: rawSource } = c.req.valid('json');
@@ -73,9 +70,11 @@ vocabRouter.post(
       const data = await enrichWords(words, {
         source,
         enrichmentType: 'batch',
+        beforeEnrich: chargeVocabularyQuota(c),
       });
       return c.json({ data });
     } catch (e) {
+      if (e instanceof HTTPException) return e.getResponse();
       const message = e instanceof Error ? e.message : String(e);
       logger.error('API Error: /api/vocab/enrich', e, { endpoint: '/api/vocab/enrich', source });
 
@@ -91,16 +90,16 @@ vocabRouter.post(
 vocabRouter.post(
   '/lite-enrich',
   requireAiContentFeatures,
-  aiVocabSingleQuota,
   validateJson(VocabLiteEnrichSchema, 'Missing word'),
   async (c) => {
     const { word, source: rawSource } = c.req.valid('json');
     const source = resolveGeminiSource(rawSource, 'manual_api');
 
     try {
-      const data = await ensureLiteVocabularyEntry(word, source);
+      const data = await ensureLiteVocabularyEntry(word, source, chargeVocabularyQuota(c));
       return c.json({ data });
     } catch (e) {
+      if (e instanceof HTTPException) return e.getResponse();
       const message = e instanceof Error ? e.message : String(e);
       logger.error('API Error: /api/vocab/lite-enrich', e, { endpoint: '/api/vocab/lite-enrich', word, source });
 
@@ -116,16 +115,16 @@ vocabRouter.post(
 vocabRouter.post(
   '/lemmatize',
   requireAiContentFeatures,
-  aiVocabSingleQuota,
   validateJson(VocabLemmatizeSchema, 'Missing word'),
   async (c) => {
     const { word, source: rawSource } = c.req.valid('json');
     const source = resolveGeminiSource(rawSource, 'import_lemmatize');
 
     try {
-      const data = await lemmatizeVocabularyWord(word, source);
+      const data = await lemmatizeVocabularyWord(word, source, chargeVocabularyQuota(c));
       return c.json({ data });
     } catch (e) {
+      if (e instanceof HTTPException) return e.getResponse();
       const message = e instanceof Error ? e.message : String(e);
       logger.error('API Error: /api/vocab/lemmatize', e, { endpoint: '/api/vocab/lemmatize', word, source });
 
@@ -141,16 +140,16 @@ vocabRouter.post(
 vocabRouter.post(
   '/lemmatize-batch',
   requireAiContentFeatures,
-  aiVocabQuota,
   validateJson(VocabLemmatizeBatchSchema, 'Missing words array'),
   async (c) => {
     const { words, source: rawSource } = c.req.valid('json');
     const source = resolveGeminiSource(rawSource, 'import_lemmatize');
 
     try {
-      const data = await lemmatizeVocabularyWords(words, source);
+      const data = await lemmatizeVocabularyWords(words, source, chargeVocabularyQuota(c));
       return c.json({ data });
     } catch (e) {
+      if (e instanceof HTTPException) return e.getResponse();
       const message = e instanceof Error ? e.message : String(e);
       logger.error('API Error: /api/vocab/lemmatize-batch', e, {
         endpoint: '/api/vocab/lemmatize-batch',
@@ -236,19 +235,19 @@ vocabRouter.post('/report', validateJson(VocabReportSchema, 'Missing vocabulary 
 vocabRouter.post(
   '/full-enrich',
   requireAiContentFeatures,
-  aiVocabSingleQuota,
   validateJson(VocabFullEnrichSchema, 'Missing word'),
   async (c) => {
     const { word } = c.req.valid('json');
     const userId = c.get('userId');
 
     try {
-      const result = await queueFullEnrichmentForWord(word, 'manual_api');
+      const result = await queueFullEnrichmentForWord(word, 'manual_api', chargeVocabularyQuota(c));
       if (result.reason === 'not_found') {
         return c.json({ error: 'Vocabulary item not found' }, 404);
       }
       return c.json(result, (result.queued ? 202 : 200) as any);
     } catch (e) {
+      if (e instanceof HTTPException) return e.getResponse();
       logger.error('API Error: /api/vocab/full-enrich', e, {
         endpoint: '/api/vocab/full-enrich',
         user_id: userId,

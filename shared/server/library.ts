@@ -591,6 +591,7 @@ export interface SaveWordToLibraryResult {
   inserted: boolean;
   saved: boolean;
   fullEnrichmentQueued: boolean;
+  skippedReason?: 'non_new_state';
 }
 
 export interface RemoveWordFromLibraryResult {
@@ -818,6 +819,25 @@ export async function saveWordToLibrary(
   vocabularyItemId: string,
   source: SavedWordSource = 'reading_popup',
 ): Promise<SaveWordToLibraryResult> {
+  const { data: reviewState, error: reviewError } = await supabaseAdmin
+    .from('review_states')
+    .select('memory_state')
+    .eq('user_id', userId)
+    .eq('vocabulary_item_id', vocabularyItemId)
+    .maybeSingle();
+  if (reviewError) {
+    throw new Error(`saved word review state lookup failed: ${reviewError.message}`);
+  }
+  if (reviewState && reviewState.memory_state !== 'new') {
+    return {
+      vocabularyItemId,
+      inserted: false,
+      saved: false,
+      fullEnrichmentQueued: false,
+      skippedReason: 'non_new_state',
+    };
+  }
+
   const queueResult = await queueFullEnrichmentForVocabularyItemId(vocabularyItemId, source);
   if (queueResult.reason === 'not_found') {
     throw new Error('这个词条不存在，无法加入词库。');
@@ -848,10 +868,12 @@ export async function saveWordToLibrary(
 }
 
 export async function getSavedWords(userId: string): Promise<SavedWordEntryPayload[]> {
-  const { data, error } = await supabaseAdmin
-    .from('user_saved_words')
-    .select(
-      `
+  const rows: SavedWordRow[] = [];
+  for (let from = 0; ; from += LIBRARY_PAGE_SIZE) {
+    const { data, error } = await supabaseAdmin
+      .from('user_saved_words')
+      .select(
+        `
       id,
       vocabulary_item_id,
       source,
@@ -867,15 +889,21 @@ export async function getSavedWords(userId: string): Promise<SavedWordEntryPaylo
         )
       )
     `,
-    )
-    .eq('user_id', userId)
-    .order('saved_at', { ascending: true });
+      )
+      .eq('user_id', userId)
+      .order('saved_at', { ascending: true })
+      .order('id')
+      .range(from, from + LIBRARY_PAGE_SIZE - 1);
 
-  if (error) {
-    throw new Error(`user_saved_words lookup failed: ${error.message}`);
+    if (error) {
+      throw new Error(`user_saved_words lookup failed: ${error.message}`);
+    }
+
+    const page = (data ?? []) as unknown as SavedWordRow[];
+    rows.push(...page);
+    if (page.length < LIBRARY_PAGE_SIZE) break;
   }
 
-  const rows = (data ?? []) as unknown as SavedWordRow[];
   const vocabularyItemIds = rows.map((row) => row.vocabulary_item_id).filter(Boolean);
   const reviewStateByWordId = new Map<string, LibraryReviewStateDetailRow>();
 
@@ -911,16 +939,22 @@ export async function getSavedWords(userId: string): Promise<SavedWordEntryPaylo
   const activeWordIds = new Set<string>();
   for (let offset = 0; offset < activeGroupIds.length; offset += LIBRARY_QUERY_CHUNK_SIZE) {
     const chunk = activeGroupIds.slice(offset, offset + LIBRARY_QUERY_CHUNK_SIZE);
-    const { data: activeWords, error: activeWordsError } = await supabaseAdmin
-      .from('learning_group_words')
-      .select('vocabulary_item_id')
-      .in('learning_group_id', chunk);
+    for (let from = 0; ; from += LIBRARY_PAGE_SIZE) {
+      const { data: activeWords, error: activeWordsError } = await supabaseAdmin
+        .from('learning_group_words')
+        .select('vocabulary_item_id')
+        .in('learning_group_id', chunk)
+        .order('id')
+        .range(from, from + LIBRARY_PAGE_SIZE - 1);
 
-    if (activeWordsError) {
-      throw new Error(`saved words active group words lookup failed: ${activeWordsError.message}`);
-    }
-    for (const row of (activeWords ?? []) as GroupWordRow[]) {
-      activeWordIds.add(row.vocabulary_item_id);
+      if (activeWordsError) {
+        throw new Error(`saved words active group words lookup failed: ${activeWordsError.message}`);
+      }
+      const page = (activeWords ?? []) as GroupWordRow[];
+      for (const row of page) {
+        activeWordIds.add(row.vocabulary_item_id);
+      }
+      if (page.length < LIBRARY_PAGE_SIZE) break;
     }
   }
 

@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import type { ButtonHTMLAttributes, HTMLAttributes, InputHTMLAttributes, ReactNode } from 'react';
@@ -113,5 +113,17 @@ describe('AuthView URL mode', () => {
     expect(screen.getByLabelText('确认新密码')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /更新密码并继续/ })).toBeInTheDocument();
     expect(screen.queryByLabelText('昵称')).not.toBeInTheDocument();
+  });
+  it('accepts a new password after the recovery session is established and the URL is clean', async () => {
+    authMock.value.isAuthenticated = true;
+    authMock.value.isPasswordRecovery = true;
+    authMock.value.updatePassword.mockResolvedValue(undefined);
+    renderAuthView('/auth?next=%2Fapp%2Fhome');
+    const password = await screen.findByLabelText('新密码');
+    fireEvent.change(password, { target: { value: 'new-password-42' } });
+    fireEvent.change(screen.getByLabelText('确认新密码'), { target: { value: 'new-password-42' } });
+    fireEvent.click(screen.getByRole('button', { name: /更新密码并继续/ }));
+    expect(await screen.findByText('Home')).toBeInTheDocument();
+    expect(authMock.value.updatePassword).toHaveBeenCalledWith('new-password-42');
   });
 });

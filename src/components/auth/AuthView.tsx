@@ -275,6 +275,7 @@ export const AuthView = () => {
     isAuthenticated,
     isAuthLoading,
     isPasswordRecovery,
+    passwordRecoveryError,
     signInWithGoogle,
     signInWithPassword,
     signUpWithPassword,
@@ -311,11 +312,16 @@ export const AuthView = () => {
   }, [location.hash, location.search]);
 
   useEffect(() => {
+    if (passwordRecoveryError) {
+      setMode('forgot');
+      setFeedback({ type: 'error', text: formatAuthErrorFeedback(passwordRecoveryError) });
+      return;
+    }
     if (isPasswordRecovery || isPasswordRecoveryUrl) {
       setMode('reset');
       setFeedback(null);
     }
-  }, [isPasswordRecovery, isPasswordRecoveryUrl]);
+  }, [isPasswordRecovery, isPasswordRecoveryUrl, passwordRecoveryError]);
 
   useEffect(() => {
     if (!oauthError) return;
@@ -411,6 +417,10 @@ export const AuthView = () => {
     }
 
     if (mode === 'reset') {
+      if (!isPasswordRecovery) {
+        setFeedback({ type: 'error', text: '重置链接无效，请重新请求密码重置邮件。' });
+        return;
+      }
       if (!form.password.trim() || !form.confirmPassword.trim()) {
         setFeedback({ type: 'error', text: '请输入新密码并再次确认。' });
         return;

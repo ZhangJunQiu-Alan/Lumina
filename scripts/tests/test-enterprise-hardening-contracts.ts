@@ -254,7 +254,13 @@ assertIncludes(rateLimitMw, 'requireAiContentFeatures', 'Unified AI feature gate
 
 // Expensive route rate limiting assertions
 const sharedAudioRoute = read('shared/api/routes/audio.ts');
-assertIncludes(sharedVocabRoute, "requireExpensiveQuota('ai_vocab'", 'Vocab route ai_vocab quota');
+// ai_vocab is charged per word actually sent to the AI provider (database hits are free).
+assertIncludes(sharedVocabRoute, "checkExpensiveQuota(c, 'ai_vocab'", 'Vocab route ai_vocab quota');
+assert.equal(
+  (sharedVocabRoute.match(/chargeVocabularyQuota\(c\)/g) ?? []).length >= 5,
+  true,
+  'Every AI vocabulary route passes chargeVocabularyQuota(c) to the enrichment call',
+);
 assertIncludes(sharedVocabRoute, "requireExpensiveQuota('ai_article'", 'Vocab route ai_article quota');
 assertIncludes(sharedAudioRoute, "requireExpensiveQuota('tts'", 'Audio route tts quota');
 

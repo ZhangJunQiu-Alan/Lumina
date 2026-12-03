@@ -89,10 +89,16 @@ export function resolveReviewState(
 
 export function reviewMorningAfterDays(now: Date, days: number, timeZone = 'UTC'): Date {
   const zone = resolveReviewTimeZone(timeZone);
-  const [year, month, day] = toReviewDateKey(now, zone).split('-').map(Number);
-  const target = Date.UTC(year, month - 1, day + days, 9);
+  return localDateHour(toReviewDateKey(now, zone), days, 9, zone);
+}
+
+const ROUTINE_DAY_RESET_HOUR = 5;
+
+function localDateHour(dateKey: string, days: number, hour: number, timeZone: string): Date {
+  const [year, month, day] = dateKey.split('-').map(Number);
+  const target = Date.UTC(year, month - 1, day + days, hour);
   const formatter = new Intl.DateTimeFormat('en-CA', {
-    timeZone: zone,
+    timeZone,
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',
@@ -119,6 +125,19 @@ export function reviewMorningAfterDays(now: Date, days: number, timeZone = 'UTC'
     if (correction === 0) break;
   }
   return new Date(candidate);
+}
+
+export function toRoutineDateKey(date: Date, timeZone: string) {
+  const dateKey = toReviewDateKey(date, timeZone);
+  if (date >= localDateHour(dateKey, 0, ROUTINE_DAY_RESET_HOUR, timeZone)) return dateKey;
+  return localDateHour(dateKey, -1, ROUTINE_DAY_RESET_HOUR, 'UTC').toISOString().slice(0, 10);
+}
+
+export function getRoutineDayBounds(dateKey: string, timeZone: string) {
+  return {
+    start: localDateHour(dateKey, 0, ROUTINE_DAY_RESET_HOUR, timeZone).toISOString(),
+    end: localDateHour(dateKey, 1, ROUTINE_DAY_RESET_HOUR, timeZone).toISOString(),
+  };
 }
 
 export function toNextReviewAt(state: MemoryState, now: Date, timeZone = 'UTC'): string | null {

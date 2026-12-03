@@ -26,6 +26,7 @@ import type {
 } from '../../types';
 
 interface HomeViewProps {
+  userId?: string;
   stats: UserStats;
   onSelectOrbitDate: (date: string) => void;
   onStart: (selection?: { libraryId?: OfficialLibraryId | null; mode?: OfficialStudyMode | null }) => void;
@@ -55,11 +56,11 @@ function isOfficialStudyMode(value: unknown): value is OfficialStudyMode {
   return value === 'sequential' || value === 'shuffle';
 }
 
-function parseStoredOfficialStudyModePreference(): StoredOfficialStudyModePreference {
-  if (typeof window === 'undefined') return {};
+function parseStoredOfficialStudyModePreference(userId: string | undefined): StoredOfficialStudyModePreference {
+  if (!userId || typeof window === 'undefined') return {};
 
   try {
-    const raw = window.localStorage.getItem(OFFICIAL_STUDY_MODE_STORAGE_KEY);
+    const raw = window.localStorage.getItem(`${OFFICIAL_STUDY_MODE_STORAGE_KEY}.${userId}`);
     if (!raw) return {};
     const parsed = JSON.parse(raw) as Partial<StoredOfficialStudyModePreference>;
     const global = isOfficialStudyMode(parsed.global) ? parsed.global : undefined;
@@ -79,17 +80,20 @@ function parseStoredOfficialStudyModePreference(): StoredOfficialStudyModePrefer
   }
 }
 
-function readStoredOfficialStudyMode(libraryId?: string | null): OfficialStudyMode | null {
-  const stored = parseStoredOfficialStudyModePreference();
+function readStoredOfficialStudyMode(userId: string | undefined, libraryId?: string | null): OfficialStudyMode | null {
+  const stored = parseStoredOfficialStudyModePreference(userId);
   const libraryMode = libraryId ? stored.byLibrary?.[libraryId] : undefined;
   return libraryMode ?? stored.global ?? null;
 }
 
-function readStoredOfficialLibraryId(officialOptions: readonly HomeOfficialLibraryOption[]): OfficialLibraryId | null {
-  if (typeof window === 'undefined' || officialOptions.length === 0) return null;
+function readStoredOfficialLibraryId(
+  userId: string | undefined,
+  officialOptions: readonly HomeOfficialLibraryOption[],
+): OfficialLibraryId | null {
+  if (!userId || typeof window === 'undefined' || officialOptions.length === 0) return null;
 
   try {
-    const storedLibraryId = window.localStorage.getItem(SELECTED_OFFICIAL_LIBRARY_STORAGE_KEY);
+    const storedLibraryId = window.localStorage.getItem(`${SELECTED_OFFICIAL_LIBRARY_STORAGE_KEY}.${userId}`);
     const matchingOption = officialOptions.find((option) => option.libraryId === storedLibraryId);
     return matchingOption?.libraryId ?? null;
   } catch {
@@ -97,65 +101,69 @@ function readStoredOfficialLibraryId(officialOptions: readonly HomeOfficialLibra
   }
 }
 
-function writeStoredOfficialLibraryId(libraryId: string | null | undefined) {
-  if (typeof window === 'undefined' || !libraryId) return;
+function writeStoredOfficialLibraryId(userId: string | undefined, libraryId: string | null | undefined) {
+  if (!userId || typeof window === 'undefined' || !libraryId) return;
 
   try {
-    window.localStorage.setItem(SELECTED_OFFICIAL_LIBRARY_STORAGE_KEY, libraryId);
+    window.localStorage.setItem(`${SELECTED_OFFICIAL_LIBRARY_STORAGE_KEY}.${userId}`, libraryId);
   } catch {
-    // Losing this preference should not block the learning flow.
+    window.dispatchEvent(new Event('lumina:storage-error'));
   }
 }
 
-function removeStoredOfficialLibraryId(libraryId?: string | null) {
-  if (typeof window === 'undefined') return;
+function removeStoredOfficialLibraryId(userId: string | undefined, libraryId?: string | null) {
+  if (!userId || typeof window === 'undefined') return;
 
   try {
-    if (!libraryId || window.localStorage.getItem(SELECTED_OFFICIAL_LIBRARY_STORAGE_KEY) === libraryId) {
-      window.localStorage.removeItem(SELECTED_OFFICIAL_LIBRARY_STORAGE_KEY);
+    if (!libraryId || window.localStorage.getItem(`${SELECTED_OFFICIAL_LIBRARY_STORAGE_KEY}.${userId}`) === libraryId) {
+      window.localStorage.removeItem(`${SELECTED_OFFICIAL_LIBRARY_STORAGE_KEY}.${userId}`);
     }
   } catch {
-    // Losing this preference should not block deleting a learning dictionary.
+    window.dispatchEvent(new Event('lumina:storage-error'));
   }
 }
 
-function writeStoredOfficialStudyMode(libraryId: string | null | undefined, mode: OfficialStudyMode) {
-  if (typeof window === 'undefined') return;
+function writeStoredOfficialStudyMode(
+  userId: string | undefined,
+  libraryId: string | null | undefined,
+  mode: OfficialStudyMode,
+) {
+  if (!userId || typeof window === 'undefined') return;
 
   try {
-    const stored = parseStoredOfficialStudyModePreference();
+    const stored = parseStoredOfficialStudyModePreference(userId);
     const byLibrary = { ...(stored.byLibrary ?? {}) };
     if (libraryId) {
       byLibrary[libraryId] = mode;
     }
     window.localStorage.setItem(
-      OFFICIAL_STUDY_MODE_STORAGE_KEY,
+      `${OFFICIAL_STUDY_MODE_STORAGE_KEY}.${userId}`,
       JSON.stringify({
         global: mode,
         byLibrary,
       }),
     );
   } catch {
-    // Losing this preference should not block the learning flow.
+    window.dispatchEvent(new Event('lumina:storage-error'));
   }
 }
 
-function removeStoredOfficialStudyMode(libraryId: string | null | undefined) {
-  if (typeof window === 'undefined' || !libraryId) return;
+function removeStoredOfficialStudyMode(userId: string | undefined, libraryId: string | null | undefined) {
+  if (!userId || typeof window === 'undefined' || !libraryId) return;
 
   try {
-    const stored = parseStoredOfficialStudyModePreference();
+    const stored = parseStoredOfficialStudyModePreference(userId);
     const byLibrary = { ...(stored.byLibrary ?? {}) };
     delete byLibrary[libraryId];
     window.localStorage.setItem(
-      OFFICIAL_STUDY_MODE_STORAGE_KEY,
+      `${OFFICIAL_STUDY_MODE_STORAGE_KEY}.${userId}`,
       JSON.stringify({
         global: stored.global,
         byLibrary,
       }),
     );
   } catch {
-    // Losing this preference should not block deleting a learning dictionary.
+    window.dispatchEvent(new Event('lumina:storage-error'));
   }
 }
 
@@ -503,6 +511,7 @@ function RoutineDropdown<T extends string>({
 // --- Main View ---
 
 export const HomeView = ({
+  userId,
   stats,
   onSelectOrbitDate,
   onStart,
@@ -533,7 +542,7 @@ export const HomeView = ({
   const [selectedLibraryId, setSelectedLibraryId] = useState<string>(
     () =>
       requestedOfficialLibraryId ??
-      readStoredOfficialLibraryId(officialOptions) ??
+      readStoredOfficialLibraryId(userId, officialOptions) ??
       routineCard.selectedOfficialLibraryId ??
       officialOptions[0]?.libraryId ??
       '',
@@ -542,9 +551,9 @@ export const HomeView = ({
   // change: handleLibraryChange writes localStorage in lockstep with
   // setSelectedLibraryId, so this stays fresh without reading on every render.
   const storedOfficialLibraryId = useMemo(
-    () => readStoredOfficialLibraryId(officialOptions),
+    () => readStoredOfficialLibraryId(userId, officialOptions),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- selectedLibraryId is the write signal, not read in the body
-    [officialOptions, selectedLibraryId],
+    [officialOptions, selectedLibraryId, userId],
   );
   const defaultLibraryId =
     requestedOfficialLibraryId ??
@@ -557,9 +566,9 @@ export const HomeView = ({
     [officialOptions, selectedLibraryId],
   );
   const [selectedMode, setSelectedMode] = useState<OfficialStudyMode>(
-    () => readStoredOfficialStudyMode(defaultLibraryId) ?? routineCard.lastUsedOfficialMode ?? 'sequential',
+    () => readStoredOfficialStudyMode(userId, defaultLibraryId) ?? routineCard.lastUsedOfficialMode ?? 'sequential',
   );
-  const hasUserSelectedModeRef = useRef(Boolean(readStoredOfficialStudyMode(defaultLibraryId)));
+  const hasUserSelectedModeRef = useRef(Boolean(readStoredOfficialStudyMode(userId, defaultLibraryId)));
   const displayedMode = selectedMode;
   const [deleteCandidate, setDeleteCandidate] = useState<HomeOfficialLibraryOption | null>(null);
   const [isDeletingLibrary, setIsDeletingLibrary] = useState(false);
@@ -595,7 +604,7 @@ export const HomeView = ({
   }, [defaultLibraryId, officialOptions, requestedOfficialLibraryId, selectedLibraryId, storedOfficialLibraryId]);
 
   useEffect(() => {
-    const storedMode = readStoredOfficialStudyMode(selectedOfficialOption?.libraryId ?? defaultLibraryId);
+    const storedMode = readStoredOfficialStudyMode(userId, selectedOfficialOption?.libraryId ?? defaultLibraryId);
     if (storedMode) {
       hasUserSelectedModeRef.current = true;
       setSelectedMode(storedMode);
@@ -610,21 +619,22 @@ export const HomeView = ({
     routineCard.lastUsedOfficialMode,
     selectedOfficialOption?.libraryId,
     selectedOfficialOption?.mode,
+    userId,
   ]);
 
   const handleLibraryChange = (libraryId: string) => {
     const nextOption = officialOptions.find((option) => option.libraryId === libraryId) ?? null;
-    const storedMode = readStoredOfficialStudyMode(libraryId);
+    const storedMode = readStoredOfficialStudyMode(userId, libraryId);
     hasUserSelectedModeRef.current = Boolean(storedMode);
     setSelectedLibraryId(libraryId);
-    writeStoredOfficialLibraryId(libraryId);
+    writeStoredOfficialLibraryId(userId, libraryId);
     setSelectedMode(storedMode ?? nextOption?.mode ?? routineCard.lastUsedOfficialMode ?? 'sequential');
   };
 
   const handleModeChange = (mode: OfficialStudyMode) => {
     hasUserSelectedModeRef.current = true;
     setSelectedMode(mode);
-    writeStoredOfficialStudyMode(selectedOfficialOption?.libraryId ?? selectedLibraryId, mode);
+    writeStoredOfficialStudyMode(userId, selectedOfficialOption?.libraryId ?? selectedLibraryId, mode);
   };
 
   const handleStart = () => {
@@ -662,8 +672,8 @@ export const HomeView = ({
     setDeleteLibraryError('');
     try {
       await onDeleteOfficialLibrary(deleteCandidate.libraryId);
-      removeStoredOfficialStudyMode(deleteCandidate.libraryId);
-      removeStoredOfficialLibraryId(deleteCandidate.libraryId);
+      removeStoredOfficialStudyMode(userId, deleteCandidate.libraryId);
+      removeStoredOfficialLibraryId(userId, deleteCandidate.libraryId);
       setSelectedLibraryId('');
       setDeleteCandidate(null);
     } catch (error) {

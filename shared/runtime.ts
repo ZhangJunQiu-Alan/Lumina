@@ -11,9 +11,14 @@
 interface RuntimeGlobals {
   Deno?: { env?: { get(key: string): string | undefined } };
   process?: { env?: Record<string, string | undefined> };
+  EdgeRuntime?: { waitUntil?: (task: Promise<unknown>) => void };
 }
 
 const runtimeGlobals = globalThis as unknown as RuntimeGlobals;
+
+export function keepAliveInEdgeRuntime(task: Promise<unknown>) {
+  runtimeGlobals.EdgeRuntime?.waitUntil?.(task);
+}
 
 /** Read an environment variable regardless of host runtime. */
 export function getEnv(name: string): string | undefined {

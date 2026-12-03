@@ -26,7 +26,7 @@ describe('durable account-scoped synchronization', () => {
     await flushSyncQueue('alice');
     expect(pendingJobs('alice')[0].payload).toEqual({ answer: 'word', timestamp: 123 });
     handler.mockResolvedValue(undefined);
-    await flushSyncQueue('alice');
+    await flushSyncQueue('alice', { ignoreBackoff: true });
     expect(handler).toHaveBeenLastCalledWith({ answer: 'word', timestamp: 123 }, 'alice');
     expect(pendingJobs('alice')).toEqual([]);
   });

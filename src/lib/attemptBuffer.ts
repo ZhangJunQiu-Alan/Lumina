@@ -2,7 +2,14 @@ import { ReviewAttemptResponse, ReviewAttemptSource } from '../types';
 import { submitBatchReviewAttempts } from './reviewApi';
 import { supabase } from './supabase';
 import { writeLocal } from './durableStorage';
-import { extractErrorStatus, isTransientError, moveToDeadLetter } from './sync/OfflineSyncManager';
+import {
+  calculateBackoffDelayMs,
+  extractErrorStatus,
+  isOffline,
+  isTransientError,
+  moveToDeadLetter,
+  registerSyncHandler,
+} from './sync/OfflineSyncManager';
 
 export interface QueuedAttempt {
   clientAttemptId: string;
@@ -20,6 +27,10 @@ export type AttemptSyncListener = (params: { attempt: QueuedAttempt; result: Rev
 const STORAGE_KEY = 'lumina.attempt-queue.v2.';
 const SYNC_THRESHOLD = 5; // 每积攒 5 个词同步一次
 const SYNC_INTERVAL_MS = 30000; // 每 30 秒强制检查一次同步
+const MAX_TRANSIENT_FAILURES = 20;
+
+const attemptKey = (item: Pick<QueuedAttempt, 'vocabularyItemId' | 'source' | 'timestamp'>) =>
+  `${item.vocabularyItemId}|${item.source}|${item.timestamp}`;
 
 class AttemptBuffer {
   private userId: string | null = null;
@@ -27,21 +38,28 @@ class AttemptBuffer {
   private activeFlush: Promise<boolean> | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private listeners = new Set<AttemptSyncListener>();
+  private synced = new Set<string>();
+  private consecutiveFailures = 0;
+  private nextFlushAt = 0;
 
   constructor() {
-    supabase.auth.onAuthStateChange((_event, session) => {
-      const userId = session?.user.id ?? null;
-      if (userId === this.userId) return;
-      this.userId = userId;
-      this.queue = [];
-      this.loadFromStorage();
-      if (userId) void this.flush();
-    });
+    supabase.auth.onAuthStateChange((_event, session) => this.setUser(session?.user.id ?? null));
     if (typeof window !== 'undefined')
       window.addEventListener('online', () => {
-        void this.flush();
+        void this.flush({ force: true });
       });
     this.startTimer();
+  }
+
+  private setUser(userId: string | null) {
+    if (userId === this.userId) return;
+    this.userId = userId;
+    this.queue = [];
+    this.synced.clear();
+    this.consecutiveFailures = 0;
+    this.nextFlushAt = 0;
+    this.loadFromStorage();
+    if (userId) void this.flush();
   }
 
   private createAttemptId() {
@@ -151,6 +169,9 @@ class AttemptBuffer {
       });
 
       // 同步成功，从主队列中移除这些已同步的项
+      this.consecutiveFailures = 0;
+      this.nextFlushAt = 0;
+      batchToSync.forEach((item) => this.synced.add(attemptKey(item)));
       const syncedIds = new Set(batchToSync.map((i) => i.clientAttemptId));
       this.queue = this.queue.filter((i) => !syncedIds.has(i.clientAttemptId));
       this.saveToStorage();
@@ -186,12 +207,15 @@ class AttemptBuffer {
         this.saveToStorage();
         return true;
       } else {
+        if (isOffline()) return false;
+        this.consecutiveFailures += 1;
+        this.nextFlushAt = Date.now() + calculateBackoffDelayMs(this.consecutiveFailures);
         const updatedBatch = batchToSync.map((item) => ({
           ...item,
           retryCount: (item.retryCount ?? 0) + 1,
         }));
 
-        const exhaustedItems = updatedBatch.filter((item) => (item.retryCount ?? 0) >= 3);
+        const exhaustedItems = updatedBatch.filter((item) => (item.retryCount ?? 0) >= MAX_TRANSIENT_FAILURES);
         if (exhaustedItems.length > 0) {
           moveToDeadLetter(
             owner,
@@ -202,8 +226,8 @@ class AttemptBuffer {
               userId: owner,
               payload: exhaustedItems,
               createdAt: Date.now(),
-              retryCount: 3,
-              maxRetries: 3,
+              retryCount: MAX_TRANSIENT_FAILURES,
+              maxRetries: MAX_TRANSIENT_FAILURES,
               nextRetryAt: 0,
             },
             `Exceeded max retries: ${e instanceof Error ? e.message : String(e)}`,
@@ -227,7 +251,9 @@ class AttemptBuffer {
   /**
    * 强制清空缓冲区并同步到服务器
    */
-  async flush() {
+  async flush(options: { force?: boolean } = {}) {
+    if (options.force) this.nextFlushAt = 0;
+    if (Date.now() < this.nextFlushAt) return;
     while (this.queue.length > 0) {
       if (this.activeFlush) {
         const completed = await this.activeFlush;
@@ -250,6 +276,33 @@ class AttemptBuffer {
   }
 
   /**
+   * Re-queue attempts parked in the unified sync queue or dead letters. Server replays
+   * same-timestamp attempts and skips stale ones, so resubmitting synced ones is safe.
+   */
+  adopt(items: unknown, userId: string) {
+    // The sync queue verified this is the signed-in user; auth may not have reached us yet.
+    if (this.userId === null) this.setUser(userId);
+    if (userId !== this.userId) throw new Error('Attempt buffer belongs to another user');
+    if (!Array.isArray(items)) return;
+    const seen = new Set([...this.synced, ...this.queue.map(attemptKey)]);
+    const adopted: QueuedAttempt[] = [];
+    for (const item of items) {
+      if (!item?.vocabularyItemId || !item.source || typeof item.timestamp !== 'number') continue;
+      if (seen.has(attemptKey(item))) continue;
+      seen.add(attemptKey(item));
+      adopted.push({
+        ...item,
+        clientAttemptId: typeof item.clientAttemptId === 'string' ? item.clientAttemptId : this.createAttemptId(),
+        retryCount: 0,
+      });
+    }
+    if (adopted.length === 0) return;
+    this.queue = [...this.queue, ...adopted].sort((a, b) => a.timestamp - b.timestamp);
+    this.saveToStorage();
+    void this.flush();
+  }
+
+  /**
    * 获取当前待同步的数量
    */
   getPendingCount() {
@@ -259,3 +312,5 @@ class AttemptBuffer {
 
 // 导出单例
 export const attemptBuffer = new AttemptBuffer();
+
+registerSyncHandler('batch_review_attempts', async (payload, userId) => attemptBuffer.adopt(payload, userId));

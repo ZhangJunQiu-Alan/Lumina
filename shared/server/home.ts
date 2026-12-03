@@ -1,3 +1,4 @@
+import { toRoutineDateKey } from './review-domain.ts';
 import { supabaseAdmin } from './supabase.ts';
 import {
   isOfficialLibraryId,
@@ -164,7 +165,6 @@ const PAGE_SIZE = 1000;
 const GROUP_ID_CHUNK_SIZE = 200;
 const LEARNING_ROUNDS = new Set<LearningRoundType>(['round1', 'round2', 'round3', 'article']);
 const ROUTINE_STEPS: RoutineStepKey[] = ['review', 'round1', 'round2', 'round3'];
-const ROUTINE_DAY_RESET_HOUR = 5;
 const ROUTINE_STEP_LABELS: Record<RoutineStepKey, string> = {
   review: 'Round 0 · 到期复习',
   round1: 'Round 1 · 词汇记忆',
@@ -205,11 +205,6 @@ function toDateKey(date: Date, timeZone: string) {
   const month = parts.find((part) => part.type === 'month')?.value ?? '01';
   const day = parts.find((part) => part.type === 'day')?.value ?? '01';
   return `${year}-${month}-${day}`;
-}
-
-function toRoutineDateKey(date: Date, timeZone: string) {
-  const shifted = new Date(date.getTime() - ROUTINE_DAY_RESET_HOUR * 60 * 60 * 1000);
-  return toDateKey(shifted, timeZone);
 }
 
 function parseDateKey(dateKey: string) {
@@ -1006,47 +1001,31 @@ async function calculateUserStreak(
   protectedDates: Set<string>,
   todayIsActive: boolean,
 ): Promise<number> {
-  const past90Days = addDays(todayKey, -90);
-  const { data, error } = await supabaseAdmin
-    .from('daily_user_statistics')
-    .select('date_key, review_word_count, learned_word_count, is_routine_finished')
-    .eq('user_id', userId)
-    .gte('date_key', past90Days)
-    .order('date_key', { ascending: false });
-
-  const statsMap = new Map<string, { isActive: boolean }>();
-  if (!error && data) {
-    for (const row of data as Array<{
-      date_key: string;
-      review_word_count: number;
-      learned_word_count: number;
-      is_routine_finished: boolean;
-    }>) {
-      const isActive = row.is_routine_finished || row.review_word_count > 0 || row.learned_word_count > 0;
-      statsMap.set(row.date_key, { isActive });
-    }
-  }
-
+  const streakPageDays = 90;
+  const maxStreakDays = 366 * 5;
   let streak = 0;
-  const todayStat = statsMap.get(todayKey);
-  const todayActive = todayIsActive || todayStat?.isActive || protectedDates.has(todayKey);
+  for (let offset = 0; offset < maxStreakDays; offset += streakPageDays) {
+    const start = addDays(todayKey, -offset);
+    const days = Math.min(streakPageDays, maxStreakDays - offset);
+    const end = addDays(start, 1 - days);
+    const { data, error } = await supabaseAdmin
+      .from('daily_user_statistics')
+      .select('date_key, review_word_count, learned_word_count, is_routine_finished')
+      .eq('user_id', userId)
+      .gte('date_key', end)
+      .lte('date_key', start)
+      .order('date_key', { ascending: false });
 
-  let checkDate: string;
-  if (todayActive) {
-    streak += 1;
-    checkDate = addDays(todayKey, -1);
-  } else {
-    checkDate = addDays(todayKey, -1);
-  }
-
-  while (true) {
-    const stat = statsMap.get(checkDate);
-    const isDayActive = stat?.isActive || protectedDates.has(checkDate);
-    if (isDayActive) {
-      streak += 1;
-      checkDate = addDays(checkDate, -1);
-    } else {
-      break;
+    const activeDates = new Set(
+      (error ? [] : (data ?? []))
+        .filter((row) => row.is_routine_finished || row.review_word_count > 0 || row.learned_word_count > 0)
+        .map((row) => row.date_key),
+    );
+    for (let dayOffset = 0; dayOffset < days; dayOffset += 1) {
+      const date = addDays(start, -dayOffset);
+      const active = (date === todayKey && todayIsActive) || activeDates.has(date) || protectedDates.has(date);
+      if (active) streak += 1;
+      else if (date !== todayKey) return streak;
     }
   }
 
@@ -1082,23 +1061,29 @@ async function fetchOfficialCompletedMemoryCounts(userId: string, learningGroups
 
   for (let offset = 0; offset < groupIds.length; offset += GROUP_ID_CHUNK_SIZE) {
     const chunk = groupIds.slice(offset, offset + GROUP_ID_CHUNK_SIZE);
-    const { data, error } = await supabaseAdmin
-      .from('learning_group_words')
-      .select('learning_group_id, vocabulary_item_id')
-      .in('learning_group_id', chunk);
+    for (let from = 0; ; from += PAGE_SIZE) {
+      const { data, error } = await supabaseAdmin
+        .from('learning_group_words')
+        .select('learning_group_id, vocabulary_item_id')
+        .in('learning_group_id', chunk)
+        .order('id')
+        .range(from, from + PAGE_SIZE - 1);
 
-    if (error) {
-      throw new Error(`official learning_group_words lookup failed: ${error.message}`);
-    }
+      if (error) {
+        throw new Error(`official learning_group_words lookup failed: ${error.message}`);
+      }
 
-    for (const row of (data ?? []) as Array<{ learning_group_id: string; vocabulary_item_id: string | null }>) {
-      const libraryId = libraryByGroupId.get(row.learning_group_id);
-      const vocabularyItemId = row.vocabulary_item_id;
-      if (!libraryId || !vocabularyItemId) continue;
-      const ids = vocabularyIdsByLibrary.get(libraryId) ?? new Set<string>();
-      ids.add(vocabularyItemId);
-      vocabularyIdsByLibrary.set(libraryId, ids);
-      allVocabularyIds.add(vocabularyItemId);
+      const page = data ?? [];
+      for (const row of page) {
+        const libraryId = libraryByGroupId.get(row.learning_group_id);
+        const vocabularyItemId = row.vocabulary_item_id;
+        if (!libraryId || !vocabularyItemId) continue;
+        const ids = vocabularyIdsByLibrary.get(libraryId) ?? new Set<string>();
+        ids.add(vocabularyItemId);
+        vocabularyIdsByLibrary.set(libraryId, ids);
+        allVocabularyIds.add(vocabularyItemId);
+      }
+      if (page.length < PAGE_SIZE) break;
     }
   }
 

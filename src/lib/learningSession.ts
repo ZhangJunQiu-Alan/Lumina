@@ -242,6 +242,17 @@ export function reconcileSessionWithRound2History(
     );
   }
 
+  if (session.round === 'round3') {
+    const stored = normalizePersistedLearningSession(session, words);
+    const passedQueueIndices = [...stored.passedQueueIndices];
+    let currentIndex = stored.currentIndex;
+    while (currentIndex < stored.queueWordIds.length - 1 && correctWordIds.has(stored.queueWordIds[currentIndex])) {
+      passedQueueIndices.push(currentIndex);
+      currentIndex += 1;
+    }
+    return { ...stored, currentIndex, passedQueueIndices, lastActiveAt };
+  }
+
   return normalizePersistedLearningSession(
     {
       ...session,

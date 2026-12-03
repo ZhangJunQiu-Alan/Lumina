@@ -1,4 +1,4 @@
-import type { MiddlewareHandler } from 'hono';
+import type { Context, MiddlewareHandler } from 'hono';
 import { isAiContentFeaturesEnabled } from '../../runtime.ts';
 import { consumeExpensiveRateLimit, isRateLimitExceeded, type ExpensiveApiGroup } from '../../expensiveRateLimit.ts';
 import { logger } from '../../server/logger.ts';
@@ -44,37 +44,44 @@ export function requireExpensiveQuota(
       weight = 1;
     }
 
-    const ip = resolveClientIp(c);
-    const result = consumeExpensiveRateLimit({
-      group,
-      userId,
-      ip,
-      weight,
-    });
-
-    if (isRateLimitExceeded(result)) {
-      logger.warn('Expensive API rate limit exceeded', {
-        request_id: c.get('requestId'),
-        endpoint: c.req.path,
-        user_id: userId,
-        group,
-        scope: result.scope,
-        window: result.window,
-        limit: result.limit,
-        weight: result.weight,
-      });
-
-      c.header('Retry-After', String(result.retryAfterSeconds));
-      return c.json(
-        {
-          error: 'Rate limit exceeded',
-          request_id: c.get('requestId'),
-          retry_after_seconds: result.retryAfterSeconds,
-        },
-        429,
-      );
-    }
+    const rejection = checkExpensiveQuota(c, group, weight);
+    if (rejection) return rejection;
 
     await next();
   };
+}
+
+export function checkExpensiveQuota(c: Context<AppEnv>, group: ExpensiveApiGroup, weight: number) {
+  const userId = c.get('userId');
+  if (!userId) return c.json({ error: 'Unauthorized', request_id: c.get('requestId') }, 401);
+  const ip = resolveClientIp(c);
+  const result = consumeExpensiveRateLimit({
+    group,
+    userId,
+    ip,
+    weight,
+  });
+
+  if (isRateLimitExceeded(result)) {
+    logger.warn('Expensive API rate limit exceeded', {
+      request_id: c.get('requestId'),
+      endpoint: c.req.path,
+      user_id: userId,
+      group,
+      scope: result.scope,
+      window: result.window,
+      limit: result.limit,
+      weight: result.weight,
+    });
+
+    c.header('Retry-After', String(result.retryAfterSeconds));
+    return c.json(
+      {
+        error: 'Rate limit exceeded',
+        request_id: c.get('requestId'),
+        retry_after_seconds: result.retryAfterSeconds,
+      },
+      429,
+    );
+  }
 }

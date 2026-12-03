@@ -10,6 +10,7 @@ vi.mock('./supabase', () => ({
       onAuthStateChange: (listener: typeof state.auth) => {
         state.auth = listener;
       },
+      getSession: async () => ({ data: { session: { user: { id: 'alice' } } } }),
     },
   },
 }));
@@ -23,6 +24,7 @@ beforeEach(() => {
   vi.stubGlobal('localStorage', {
     getItem: (key: string) => values.get(key) ?? null,
     setItem: (key: string, value: string) => values.set(key, value),
+    removeItem: (key: string) => values.delete(key),
   });
   Object.defineProperty(navigator, 'onLine', { configurable: true, value: false });
 });
@@ -54,6 +56,45 @@ it('keeps offline answers on disk and restores them only for their owner', async
   expect(state.submit).toHaveBeenCalledWith([expect.objectContaining(answer)], 'alice');
   expect(attemptBuffer.getPendingCount()).toBe(0);
   expect(JSON.parse(localStorage.getItem('lumina.attempt-queue.v2.bob')!)).toHaveLength(1);
+});
+
+it('keeps unsent answers in the buffer when the sync status counts pending jobs', async () => {
+  const { attemptBuffer } = await import('./attemptBuffer');
+  const { pendingJobs } = await import('./sync/OfflineSyncManager');
+  signIn('alice');
+  await attemptBuffer.pushAttempt(answer);
+  await attemptBuffer.pushAttempt({ ...answer, vocabularyItemId: 'word-2' });
+  expect(pendingJobs('alice')).toEqual([]);
+  expect(JSON.parse(localStorage.getItem('lumina.attempt-queue.v2.alice')!)).toHaveLength(2);
+});
+
+it('drains attempts stranded in the unified sync queue once, without duplicates', async () => {
+  const { attemptBuffer } = await import('./attemptBuffer');
+  const { flushSyncQueue, pendingJobs } = await import('./sync/OfflineSyncManager');
+  const a = { ...answer, clientAttemptId: 'a', timestamp: 1 };
+  const b = { ...answer, vocabularyItemId: 'word-2', clientAttemptId: 'b', timestamp: 2 };
+  const job = (id: string, payload: unknown[]) => ({
+    id,
+    kind: 'batch_review_attempts',
+    revision: id,
+    userId: 'alice',
+    payload,
+    createdAt: 0,
+    retryCount: 0,
+    maxRetries: 3,
+    nextRetryAt: 0,
+  });
+  localStorage.setItem('lumina.sync.unified.v1.alice', JSON.stringify([job('j1', [a]), job('j2', [b, a])]));
+  Object.defineProperty(navigator, 'onLine', { value: true });
+  state.submit.mockImplementation(async (batch: unknown[]) => batch.map(() => ({ ignored: true })));
+
+  await flushSyncQueue('alice');
+  await attemptBuffer.flush();
+
+  expect(pendingJobs('alice')).toEqual([]);
+  const sent = state.submit.mock.calls.flatMap(([batch]) => batch as { vocabularyItemId: string; timestamp: number }[]);
+  expect(sent.map((item) => `${item.vocabularyItemId}@${item.timestamp}`)).toEqual(['word@1', 'word-2@2']);
+  expect(attemptBuffer.getPendingCount()).toBe(0);
 });
 
 it('does not remove another account’s data when a late request finishes', async () => {
@@ -118,4 +159,25 @@ it('isolates 400 Bad Request attempts to DLQ without permanently blocking subseq
   await attemptBuffer.flush();
   expect(attemptBuffer.getPendingCount()).toBe(0);
   expect(state.submit).toHaveBeenCalledTimes(2);
+});
+
+it('keeps answers through repeated transient failures and backs off between automatic flushes', async () => {
+  const { attemptBuffer } = await import('./attemptBuffer');
+  const { deadLetterJobs } = await import('./sync/OfflineSyncManager');
+  signIn('alice');
+  Object.defineProperty(navigator, 'onLine', { value: true });
+  state.submit.mockRejectedValue(Object.assign(new Error('Bad Gateway'), { status: 502 }));
+  await attemptBuffer.pushAttempt({ ...answer, timestamp: 1 } as typeof answer);
+  await attemptBuffer.flush({ force: true });
+  await attemptBuffer.flush();
+  await attemptBuffer.flush();
+  expect(state.submit).toHaveBeenCalledTimes(1);
+
+  for (let i = 0; i < 5; i += 1) await attemptBuffer.flush({ force: true });
+  expect(attemptBuffer.getPendingCount()).toBe(1);
+  expect(deadLetterJobs('alice')).toHaveLength(0);
+
+  state.submit.mockImplementation(async (batch: unknown[]) => batch.map(() => ({ ignored: false })));
+  await attemptBuffer.flush({ force: true });
+  expect(attemptBuffer.getPendingCount()).toBe(0);
 });

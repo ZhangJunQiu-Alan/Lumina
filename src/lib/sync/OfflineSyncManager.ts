@@ -5,10 +5,13 @@ import type { DeadLetterJob, SyncHandler, SyncJobError, UnifiedSyncJob } from '.
 const UNIFIED_QUEUE_PREFIX = 'lumina.sync.unified.v1.';
 const DEAD_LETTER_PREFIX = 'lumina.sync.dead-letter.v1.';
 const LEGACY_SYNC_PREFIX = 'lumina.sync.v1.';
-const LEGACY_ATTEMPT_PREFIX = 'lumina.attempt-queue.v2.';
 
-const DEFAULT_MAX_RETRIES = 3;
+// Transient failures (network, 5xx, expired session) keep retrying with backoff; only this many
+// failures while online dead-letter a job, so a flaky connection never parks progress.
+const DEFAULT_MAX_RETRIES = 20;
+const MAX_BACKOFF_MS = 5 * 60 * 1000;
 const handlers = new Map<string, SyncHandler>();
+let handlerAnnouncementQueued = false;
 const activeFlushes = new Map<string, Promise<void>>();
 const backoffTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
@@ -18,6 +21,11 @@ function unifiedKey(userId: string) {
 
 function deadLetterKey(userId: string) {
   return `${DEAD_LETTER_PREFIX}${userId}`;
+}
+
+// A function call, so TypeScript does not narrow navigator.onLine across awaits.
+export function isOffline() {
+  return typeof navigator !== 'undefined' && navigator.onLine === false;
 }
 
 export function extractErrorStatus(error: unknown): number | undefined {
@@ -46,8 +54,8 @@ export function isTransientError(error: unknown): boolean {
   }
   const status = extractErrorStatus(error);
   if (typeof status === 'number') {
-    // 429 Rate Limit is transient
-    if (status === 429) return true;
+    // 401 (expired session, refreshed on the next request), 408 and 429 are transient
+    if (status === 401 || status === 408 || status === 429) return true;
     // 502, 503, 504 are transient gateway / service unavailable
     if (status === 502 || status === 503 || status === 504) return true;
     // Non-transient client errors (400 Bad Request, 401, 403, 404, 409, 422)
@@ -73,23 +81,21 @@ export function isTransientError(error: unknown): boolean {
 
 export function calculateBackoffDelayMs(retryCount: number): number {
   const baseDelay = 1000;
-  const maxDelay = 30000;
-  const exponent = Math.max(0, retryCount - 1);
-  return Math.min(maxDelay, baseDelay * Math.pow(2, exponent));
+  const exponent = Math.min(20, Math.max(0, retryCount - 1));
+  return Math.min(MAX_BACKOFF_MS, baseDelay * Math.pow(2, exponent));
 }
 
 function migrateLegacyStorageIfPresent(userId: string) {
   if (typeof window === 'undefined' || !userId) return;
 
   const legacySyncRaw = localStorage.getItem(`${LEGACY_SYNC_PREFIX}${userId}`);
-  const legacyAttemptRaw = localStorage.getItem(`${LEGACY_ATTEMPT_PREFIX}${userId}`);
-  if (!legacySyncRaw && !legacyAttemptRaw) return;
+  if (!legacySyncRaw) return;
 
   const currentJobs = readLocal<UnifiedSyncJob[]>(unifiedKey(userId)) ?? [];
   const nextJobs: UnifiedSyncJob[] = Array.isArray(currentJobs) ? [...currentJobs] : [];
   let changed = false;
 
-  // 1. Migrate legacy syncQueue (lumina.sync.v1.${userId})
+  // lumina.attempt-queue.v2 is attemptBuffer's live key, not legacy: never migrate it here.
   if (legacySyncRaw) {
     try {
       const parsed = JSON.parse(legacySyncRaw);
@@ -119,31 +125,6 @@ function migrateLegacyStorageIfPresent(userId: string) {
     localStorage.removeItem(`${LEGACY_SYNC_PREFIX}${userId}`);
   }
 
-  // 2. Migrate legacy attemptBuffer (lumina.attempt-queue.v2.${userId})
-  if (legacyAttemptRaw) {
-    try {
-      const parsed = JSON.parse(legacyAttemptRaw);
-      if (Array.isArray(parsed) && parsed.length > 0) {
-        const batchId = `migrated-attempt-batch-${Date.now()}`;
-        nextJobs.push({
-          id: batchId,
-          kind: 'batch_review_attempts',
-          revision: crypto.randomUUID(),
-          userId,
-          payload: parsed,
-          createdAt: Date.now(),
-          retryCount: 0,
-          maxRetries: DEFAULT_MAX_RETRIES,
-          nextRetryAt: 0,
-        });
-        changed = true;
-      }
-    } catch {
-      // Ignore corrupted legacy attempt payload
-    }
-    localStorage.removeItem(`${LEGACY_ATTEMPT_PREFIX}${userId}`);
-  }
-
   if (changed) {
     writeLocal(unifiedKey(userId), nextJobs);
     window.dispatchEvent(new Event('lumina:sync-change'));
@@ -152,6 +133,13 @@ function migrateLegacyStorageIfPresent(userId: string) {
 
 export function registerSyncHandler(kind: string, handler: SyncHandler) {
   handlers.set(kind, handler);
+  // Handlers in lazily loaded modules register after the first flush already skipped their jobs.
+  if (typeof window === 'undefined' || handlerAnnouncementQueued) return;
+  handlerAnnouncementQueued = true;
+  queueMicrotask(() => {
+    handlerAnnouncementQueued = false;
+    window.dispatchEvent(new Event('lumina:sync-handlers-changed'));
+  });
 }
 
 export function pendingJobs(userId: string): UnifiedSyncJob[] {
@@ -208,24 +196,30 @@ export function retryDeadLetters(userId: string) {
   if (deadList.length === 0) return;
 
   const current = pendingJobs(userId);
-  const restoredJobs: UnifiedSyncJob[] = deadList.map((item) => ({
-    id: item.id,
-    kind: item.kind,
-    revision: crypto.randomUUID(),
-    userId: item.userId,
-    payload: item.payload,
-    createdAt: item.createdAt,
-    retryCount: 0,
-    maxRetries: item.maxRetries || DEFAULT_MAX_RETRIES,
-    nextRetryAt: 0,
-  }));
+  // A pending job with the same id was enqueued after the failure, so it is newer: keep it.
+  const pendingIds = new Set(current.map((job) => job.id));
+  const restoredJobs: UnifiedSyncJob[] = deadList
+    .filter((item) => !pendingIds.has(item.id))
+    .map((item) => ({
+      id: item.id,
+      kind: item.kind,
+      revision: crypto.randomUUID(),
+      userId: item.userId,
+      payload: item.payload,
+      createdAt: item.createdAt,
+      retryCount: 0,
+      maxRetries: DEFAULT_MAX_RETRIES,
+      nextRetryAt: 0,
+    }));
 
-  const existingIds = new Set(restoredJobs.map((j) => j.id));
-  const merged = [...current.filter((j) => !existingIds.has(j.id)), ...restoredJobs];
-  writePendingJobs(userId, merged);
+  // Restored jobs were enqueued before anything still pending for them: keep the original order.
+  writePendingJobs(
+    userId,
+    [...current, ...restoredJobs].sort((left, right) => (left.createdAt ?? 0) - (right.createdAt ?? 0)),
+  );
   clearDeadLetters(userId);
 
-  void flushSyncQueue(userId);
+  void flushSyncQueue(userId, { ignoreBackoff: true });
 }
 
 export interface EnqueueSyncOptions {
@@ -258,7 +252,21 @@ export function enqueueSync<T = unknown>(
 }
 
 export interface FlushOptions {
+  /** Retry the head job now even if it is backing off (user retry, network back online). */
   ignoreBackoff?: boolean;
+}
+
+function scheduleRetry(userId: string, delayMs: number) {
+  if (typeof window === 'undefined') return;
+  if (backoffTimers.has(userId)) clearTimeout(backoffTimers.get(userId)!);
+  const timer = setTimeout(
+    () => {
+      backoffTimers.delete(userId);
+      void flushSyncQueue(userId);
+    },
+    Math.max(100, delayMs),
+  );
+  backoffTimers.set(userId, timer);
 }
 
 export function flushSyncQueue(userId: string, options?: FlushOptions): Promise<void> {
@@ -267,100 +275,66 @@ export function flushSyncQueue(userId: string, options?: FlushOptions): Promise<
     return activeFlushes.get(userId)!;
   }
 
-  const ignoreBackoff = options?.ignoreBackoff ?? true;
+  const ignoreBackoff = options?.ignoreBackoff ?? false;
 
   const run = (async () => {
     while (navigator.onLine !== false) {
-      const now = Date.now();
-      const allJobs = pendingJobs(userId);
-      // Find the first job that has a registered handler and is eligible to run
-      const executableJob = allJobs.find(
-        (item) => handlers.has(item.kind) && (ignoreBackoff || item.nextRetryAt <= now),
-      );
+      // Strict FIFO among jobs this page can run: later jobs never overtake one that is backing off.
+      const job = pendingJobs(userId).find((item) => handlers.has(item.kind));
+      if (!job) return;
 
-      if (!executableJob) {
-        // If there are registered jobs waiting on backoff timer, schedule wakeup
-        const waitingJob = allJobs
-          .filter((item) => handlers.has(item.kind) && item.nextRetryAt > now)
-          .sort((a, b) => a.nextRetryAt - b.nextRetryAt)[0];
-
-        if (waitingJob && typeof window !== 'undefined') {
-          const delay = Math.max(100, waitingJob.nextRetryAt - now);
-          if (backoffTimers.has(userId)) clearTimeout(backoffTimers.get(userId)!);
-          const timer = setTimeout(() => {
-            backoffTimers.delete(userId);
-            void flushSyncQueue(userId, { ignoreBackoff: false });
-          }, delay);
-          backoffTimers.set(userId, timer);
-        }
+      const waitMs = job.nextRetryAt - Date.now();
+      if (!ignoreBackoff && waitMs > 0) {
+        scheduleRetry(userId, waitMs);
         return;
       }
 
-      const handler = handlers.get(executableJob.kind)!;
+      const handler = handlers.get(job.kind)!;
       const { data } = await supabase.auth.getSession();
       if (data.session?.user.id !== userId) return;
 
       try {
-        await handler(executableJob.payload, userId);
+        await handler(job.payload, userId);
 
-        // Success: remove from pending queue
-        const remaining = pendingJobs(userId).filter((item) => item.revision !== executableJob.revision);
+        const remaining = pendingJobs(userId).filter((item) => item.revision !== job.revision);
         writePendingJobs(userId, remaining);
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('lumina:sync-job-done', { detail: { kind: job.kind } }));
+        }
       } catch (err: unknown) {
         const errorMsg = err instanceof Error ? err.message : String(err);
         const status = extractErrorStatus(err);
         const transient = isTransientError(err);
-        const reachedMaxRetries = executableJob.retryCount + 1 >= executableJob.maxRetries;
 
-        if (!transient || reachedMaxRetries) {
-          // Non-transient poison pill OR retry limit exhausted -> isolate to dead letter queue
+        if (transient && isOffline()) return;
+
+        const nextRetryCount = job.retryCount + 1;
+        const maxRetries = Math.max(job.maxRetries || 0, DEFAULT_MAX_RETRIES);
+        if (!transient || nextRetryCount >= maxRetries) {
           const fatalReason = !transient
             ? `Non-transient client error (HTTP ${status ?? 'unknown'}): ${errorMsg}`
-            : `Exceeded max retry attempts (${executableJob.maxRetries}): ${errorMsg}`;
+            : `Exceeded max retry attempts (${maxRetries}): ${errorMsg}`;
 
-          moveToDeadLetter(userId, executableJob, fatalReason);
-
-          // Remove the poison pill from pending queue to UNBLOCK subsequent jobs!
-          const remaining = pendingJobs(userId).filter((item) => item.revision !== executableJob.revision);
+          moveToDeadLetter(userId, job, fatalReason);
+          const remaining = pendingJobs(userId).filter((item) => item.revision !== job.revision);
           writePendingJobs(userId, remaining);
-
-          // Continue loop to process remaining jobs in queue!
           continue;
-        } else {
-          // Transient error: increment retry count and apply exponential backoff
-          const nextRetryCount = executableJob.retryCount + 1;
-          const backoffDelay = calculateBackoffDelayMs(nextRetryCount);
-          const errorDetails: SyncJobError = {
-            status,
-            message: errorMsg,
-            timestamp: Date.now(),
-          };
-
-          const updatedJob: UnifiedSyncJob = {
-            ...executableJob,
-            retryCount: nextRetryCount,
-            nextRetryAt: Date.now() + backoffDelay,
-            lastError: errorDetails,
-          };
-
-          const updatedQueue = pendingJobs(userId).map((item) =>
-            item.revision === executableJob.revision ? updatedJob : item,
-          );
-          writePendingJobs(userId, updatedQueue);
-
-          // Schedule auto-retry timer
-          if (typeof window !== 'undefined') {
-            if (backoffTimers.has(userId)) clearTimeout(backoffTimers.get(userId)!);
-            const timer = setTimeout(() => {
-              backoffTimers.delete(userId);
-              void flushSyncQueue(userId, { ignoreBackoff: false });
-            }, backoffDelay);
-            backoffTimers.set(userId, timer);
-          }
-
-          // Transient error halts immediate draining until backoff timer or online event fires
-          return;
         }
+
+        const backoffDelay = calculateBackoffDelayMs(nextRetryCount);
+        const errorDetails: SyncJobError = { status, message: errorMsg, timestamp: Date.now() };
+        const updatedJob: UnifiedSyncJob = {
+          ...job,
+          retryCount: nextRetryCount,
+          nextRetryAt: Date.now() + backoffDelay,
+          lastError: errorDetails,
+        };
+        writePendingJobs(
+          userId,
+          pendingJobs(userId).map((item) => (item.revision === job.revision ? updatedJob : item)),
+        );
+        scheduleRetry(userId, backoffDelay);
+        return;
       }
     }
   })().finally(() => {

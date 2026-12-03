@@ -28,7 +28,7 @@ import { StudyShortcutHint } from './views/StudyShortcutHelp';
 import { attemptBuffer } from '../../lib/attemptBuffer';
 import { readLocal, writeLocal } from '../../lib/durableStorage';
 import type { ReviewRecovery } from '../../lib/learningRecovery';
-import { markReviewWordMastered, markReviewWordUnknown } from '../../lib/reviewApi';
+import { markReviewWordMastered } from '../../lib/reviewApi';
 import { reportVocabularyIssue, type VocabularyIssueType } from '../../lib/vocabReportApi';
 import {
   ActionFeedback,
@@ -216,6 +216,7 @@ export const LearningEngine = ({
     () => new Set(initialEngineState.initialRound1ConfirmedIds),
   );
   const [round1WaitingForMoreWords, setRound1WaitingForMoreWords] = useState(false);
+  const [round1CompletionFailed, setRound1CompletionFailed] = useState(false);
 
   const initialUniqueCount = useMemo(() => {
     const queueWordIds = new Set(initialEngineState.queue.map((word) => word.id));
@@ -316,6 +317,7 @@ export const LearningEngine = ({
     playExampleSentence,
   } = useLearningAudio({
     currentWord,
+    currentIndex,
     canPlayExampleAudio,
   });
   const inputDraftKey =
@@ -323,14 +325,26 @@ export const LearningEngine = ({
       ? `lumina.input.v1.${userId}.${initialSession?.groupId ?? reviewRunId.current}.${type}.${currentIndex}.${currentWord.id}`
       : null;
   const [hydratedDraftKey, setHydratedDraftKey] = useState<string | null>(null);
+  const clearInputDraft = useCallback(() => {
+    if (!inputDraftKey) return;
+    try {
+      localStorage.removeItem(inputDraftKey);
+    } catch {
+      window.dispatchEvent(new Event('lumina:storage-error'));
+    }
+  }, [inputDraftKey]);
   useEffect(() => {
     if (!inputDraftKey || inputDraftKey !== hydratedDraftKey) return;
+    if (!inputValue && !showAnswer) {
+      clearInputDraft();
+      return;
+    }
     try {
-      writeLocal(inputDraftKey, { input: inputValue, showAnswer });
+      writeLocal(inputDraftKey, { input: inputValue, showAnswer, savedAt: Date.now() });
     } catch (error) {
       setSubmitError((error as Error).message);
     }
-  }, [hydratedDraftKey, inputDraftKey, inputValue, showAnswer]);
+  }, [clearInputDraft, hydratedDraftKey, inputDraftKey, inputValue, showAnswer]);
   const viewedWord = queue[viewIndex] ?? currentWord;
   const isViewingHistory = viewIndex !== currentIndex;
   if (viewIndex !== prevViewIndex) {
@@ -406,6 +420,7 @@ export const LearningEngine = ({
     setIsSubmittingAttempt(false);
     setSubmitError('');
     setRound1WaitingForMoreWords(false);
+    setRound1CompletionFailed(false);
     setIsActionMenuOpen(false);
     setIsReportSheetOpen(false);
     setActionFeedback(null);
@@ -442,14 +457,6 @@ export const LearningEngine = ({
     },
     [],
   );
-
-  useEffect(() => {
-    if (!inputDraftKey) return;
-    const draft = readLocal<{ input: string; showAnswer: boolean }>(inputDraftKey);
-    setInputValue(typeof draft?.input === 'string' ? draft.input : '');
-    setShowAnswer(draft?.showAnswer === true);
-    setHydratedDraftKey(inputDraftKey);
-  }, [inputDraftKey]);
 
   useEffect(() => {
     if (viewIndex === currentIndex) {
@@ -556,22 +563,34 @@ export const LearningEngine = ({
       stopPlayback();
       round1CompletionInFlightRef.current = true;
       setRound1WaitingForMoreWords(false);
+      setRound1CompletionFailed(false);
       setSubmitError('');
       void attemptBuffer.flush();
-      void onComplete(
-        buildSessionSnapshot({
-          round: 'round1',
-          currentIndex: overrides.currentIndex ?? currentIndexRef.current,
-          queueWordIds: overrides.queueWordIds ?? queueRef.current.map((word) => word.id),
-          passedQueueIndices: overrides.passedQueueIndices ?? passedQueueIndicesArray,
-          round1ConfirmedWordIds: confirmedWordIds,
-        }),
-      );
+      const snapshot = buildSessionSnapshot({
+        round: 'round1',
+        currentIndex: overrides.currentIndex ?? currentIndexRef.current,
+        queueWordIds: overrides.queueWordIds ?? queueRef.current.map((word) => word.id),
+        passedQueueIndices: overrides.passedQueueIndices ?? passedQueueIndicesArray,
+        round1ConfirmedWordIds: confirmedWordIds,
+      });
+      const finish = async () => {
+        try {
+          await onComplete(snapshot);
+          clearInputDraft();
+        } catch (error) {
+          round1CompletionInFlightRef.current = false;
+          round1SubmittedInputKeyRef.current = null;
+          setSubmitError(error instanceof Error ? error.message : '无法完成第一轮，请重试。');
+          setRound1CompletionFailed(true);
+        }
+      };
+      void finish();
       return true;
     },
     [
       buildSessionSnapshot,
       clearAnswerRevealTimeout,
+      clearInputDraft,
       getRound1NoConfirmedMessage,
       onComplete,
       passedQueueIndicesArray,
@@ -584,6 +603,8 @@ export const LearningEngine = ({
     const currentWordAlreadyConfirmed = Boolean(currentWord?.id && round1ConfirmedWordIds.has(currentWord.id));
     if (
       type !== 'round1' ||
+      round1CompletionInFlightRef.current ||
+      round1CompletionFailed ||
       (!round1WaitingForMoreWords && !currentWordAlreadyConfirmed) ||
       currentIndex >= queue.length - 1
     ) {
@@ -591,6 +612,7 @@ export const LearningEngine = ({
     }
 
     const nextIndex = currentIndex + 1;
+    clearInputDraft();
     currentIndexRef.current = nextIndex;
     setCurrentIndex(nextIndex);
     setViewIndex(nextIndex);
@@ -600,7 +622,16 @@ export const LearningEngine = ({
     setShowAnswer(false);
     setSubmitError('');
     setRound1WaitingForMoreWords(false);
-  }, [currentIndex, currentWord?.id, queue.length, round1ConfirmedWordIds, round1WaitingForMoreWords, type]);
+  }, [
+    clearInputDraft,
+    currentIndex,
+    currentWord?.id,
+    queue.length,
+    round1CompletionFailed,
+    round1ConfirmedWordIds,
+    round1WaitingForMoreWords,
+    type,
+  ]);
 
   useEffect(() => {
     if (type !== 'round1' || !round1WaitingForMoreWords || round1CanWaitForMoreWords) return;
@@ -652,10 +683,12 @@ export const LearningEngine = ({
   }, [currentWord]);
 
   const nextWord = useCallback(() => {
+    if (queueRef.current.length === 0) return;
     clearAnswerRevealTimeout();
     stopPlayback();
     round3AutoSubmitKeyRef.current = null;
     if (currentIndexRef.current < queueRef.current.length - 1) {
+      clearInputDraft();
       const nextIndex = currentIndexRef.current + 1;
       currentIndexRef.current = nextIndex;
       setCurrentIndex(nextIndex);
@@ -674,6 +707,9 @@ export const LearningEngine = ({
         return;
       }
 
+      clearInputDraft();
+      setInputValue('');
+      setShowAnswer(false);
       // 学习一轮结束，强制触发一次同步
       void attemptBuffer.flush();
       if (type === 'review') reviewCompletedRef.current = true;
@@ -686,7 +722,39 @@ export const LearningEngine = ({
             }),
       );
     }
-  }, [buildSessionSnapshot, clearAnswerRevealTimeout, onComplete, stopPlayback, type]);
+  }, [buildSessionSnapshot, clearAnswerRevealTimeout, clearInputDraft, onComplete, stopPlayback, type]);
+
+  const resumeAnswerReveal = useEffectEvent((input: string) => {
+    if (!isDictationRound || !currentWord) return;
+    const wasCorrect = input.trim().length > 0;
+    const wordId = currentWord.id;
+    setIsWrong(!wasCorrect);
+    if (!wasCorrect && !queueRef.current.slice(currentIndexRef.current + 1).some((word) => word.id === wordId)) {
+      requeueCurrentWord();
+    }
+    answerRevealTimeoutRef.current = setTimeout(
+      () => {
+        if (wasCorrect) {
+          setCompletedWordIds((previous) => new Set(previous).add(wordId));
+          markCurrentQueueIndexPassed();
+        }
+        nextWord();
+      },
+      wasCorrect ? preferences.correctAnswerRevealMs : preferences.wrongAnswerRevealMs,
+    );
+  });
+
+  useEffect(() => {
+    if (!inputDraftKey) return;
+    const draft = readLocal<{ input: string; showAnswer: boolean }>(inputDraftKey);
+    const input = typeof draft?.input === 'string' ? draft.input : '';
+    const revealed = draft?.showAnswer === true;
+    setInputValue(input);
+    setShowAnswer(revealed);
+    setHydratedDraftKey(inputDraftKey);
+    if (revealed) resumeAnswerReveal(input);
+    return clearAnswerRevealTimeout;
+  }, [clearAnswerRevealTimeout, inputDraftKey]);
 
   const navigableQueueIndices = useMemo(() => {
     if (type === 'article' || !currentWord) return [];
@@ -772,6 +840,7 @@ export const LearningEngine = ({
       const removedWord = previousQueue.find((word) => word.id === wordId);
       if (!removedWord || filteredQueue.length === previousQueue.length) return null;
 
+      clearInputDraft();
       const rollbackWord: OptimisticallyRemovedWord = {
         word: removedWord,
         wasCompleted: completedWordIdsRef.current.has(wordId),
@@ -858,6 +927,7 @@ export const LearningEngine = ({
     [
       buildSessionSnapshot,
       clearAnswerRevealTimeout,
+      clearInputDraft,
       onComplete,
       round1ConfirmedWordIdsArray,
       stopPlayback,
@@ -1085,6 +1155,7 @@ export const LearningEngine = ({
   const persistAttempt = useCallback(
     async (wasCorrect: boolean) => {
       if (!roundSource) return true;
+      if (!currentWord) return false;
 
       try {
         const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -1105,11 +1176,11 @@ export const LearningEngine = ({
         return false;
       }
     },
-    [currentWord.id, initialSession?.groupId, roundSource],
+    [currentWord, initialSession?.groupId, roundSource],
   );
 
   const handleRound3PrimaryAction = useCallback(() => {
-    if (isViewingHistory || isSubmittingAttempt) return;
+    if (!currentWord || isViewingHistory || isSubmittingAttempt) return;
 
     if (!showAnswer) {
       setSubmitError('');
@@ -1119,20 +1190,18 @@ export const LearningEngine = ({
 
     markCurrentQueueIndexPassed();
     nextWord();
-  }, [isSubmittingAttempt, isViewingHistory, markCurrentQueueIndexPassed, nextWord, showAnswer]);
+  }, [currentWord, isSubmittingAttempt, isViewingHistory, markCurrentQueueIndexPassed, nextWord, showAnswer]);
 
   const handleRound3Unknown = useCallback(async () => {
-    if (isViewingHistory || !showAnswer || isSubmittingAttempt) return;
+    if (!currentWord || isViewingHistory || !showAnswer || isSubmittingAttempt) return;
 
     setIsSubmittingAttempt(true);
     setSubmitError('');
 
     try {
-      await markReviewWordUnknown({
-        vocabularyItemId: currentWord.id,
-        learningGroupId: initialSession?.groupId,
-        timestamp: Date.now(),
-      });
+      // Only the recall round shows "不认识": record it as a failed recall answer through the ordered
+      // attempt buffer (normal scheduling) instead of a hard reset that makes the word due at once.
+      if (!(await persistAttempt(false))) throw new Error('答案未能保存，请检查存储空间后重试。');
       requeueCurrentWord();
       nextWord();
     } catch (error) {
@@ -1140,24 +1209,17 @@ export const LearningEngine = ({
     } finally {
       setIsSubmittingAttempt(false);
     }
-  }, [
-    currentWord.id,
-    initialSession?.groupId,
-    isSubmittingAttempt,
-    isViewingHistory,
-    nextWord,
-    requeueCurrentWord,
-    showAnswer,
-  ]);
+  }, [currentWord, isSubmittingAttempt, isViewingHistory, nextWord, persistAttempt, requeueCurrentWord, showAnswer]);
 
   const validateCurrentInput = useCallback(
     async (rawInput = inputValue) => {
       // 防止重复提交
-      if (showAnswer || isSubmittingAttempt || isViewingHistory) return;
+      if (!currentWord || showAnswer || isSubmittingAttempt || isViewingHistory) return;
+      if (type === 'round1' && round1CompletionInFlightRef.current) return;
 
       const trimmedInput = rawInput.trim().toLowerCase();
       const wasCorrect = stripDiacritics(trimmedInput) === stripDiacritics(expectedInput);
-      const round1SubmissionKey = type === 'round1' && currentWord ? `${currentWord.id}:${expectedInput}` : null;
+      const round1SubmissionKey = type === 'round1' ? `${currentWord.id}:${expectedInput}` : null;
 
       if (wasCorrect && round1SubmissionKey) {
         if (round1SubmittedInputKeyRef.current === round1SubmissionKey) return;
@@ -1527,9 +1589,14 @@ export const LearningEngine = ({
   );
 
   const submitErrorBanner =
-    submitError || audioError ? (
+    submitError || audioError || round1CompletionFailed ? (
       <div className="rounded-2xl bg-apple-red/10 px-4 py-3 text-sm font-medium text-apple-red" role="alert">
         {submitError || audioError}
+        {round1CompletionFailed && (
+          <button type="button" className="ml-3 font-bold underline" onClick={() => completeRound1WithConfirmedWords()}>
+            重试完成第一轮
+          </button>
+        )}
       </div>
     ) : null;
 

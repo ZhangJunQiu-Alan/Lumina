@@ -1,5 +1,3 @@
-import { isAuthApiError } from '@supabase/supabase-js';
-
 export interface AuthErrorCopy {
   text: string;
   hint?: string;
@@ -37,7 +35,7 @@ function matchByMessage(raw: string): AuthErrorCopy | null {
 }
 
 export function describeAuthError(error: unknown): AuthErrorCopy {
-  if (isAuthApiError(error)) {
+  if (error && typeof error === 'object' && 'code' in error) {
     switch (error.code) {
       case 'email_address_invalid':
         return { text: '邮箱格式无效', hint: '请检查邮箱地址是否完整，例如 name@example.com。' };
@@ -49,7 +47,10 @@ export function describeAuthError(error: unknown): AuthErrorCopy {
         return { text: '密码未达到要求', hint: '至少 8 位，尽量混合字母和数字。' };
       case 'over_email_send_rate_limit':
       case 'over_request_rate_limit':
+      case 'rate_limited':
         return { text: '尝试次数过多', hint: '请稍后重试。' };
+      case 'invalid_recovery_link':
+        return { text: '无法使用此重置链接', hint: '请在当前浏览器重新请求密码重置邮件。' };
       case 'invalid_credentials':
         return { text: '邮箱或密码错误', hint: '请检查邮箱和密码，或选择“忘记密码”。' };
       case 'email_not_confirmed':

@@ -828,27 +828,59 @@ export async function fetchOfficialResumeCandidates(userId: string) {
   ) as Record<OfficialLibraryId, OfficialResumeTargets>;
 }
 
+function isCompletionJob(job: { kind: string; payload?: unknown } | undefined) {
+  if (job?.kind === 'group-complete-atomic') return true;
+  return (
+    job?.kind === 'session-clear' &&
+    (job.payload as { options?: { markCompleted?: boolean } } | undefined)?.options?.markCompleted === true
+  );
+}
+
+function pendingSessionJob(userId: string, groupId: string) {
+  return pendingJobs(userId).find((job) => job.id === `session:${groupId}`);
+}
+
 export async function fetchLearningGroupSession(userId: string, groupId: string): Promise<LearningRecovery | null> {
   const local = readLearningRecovery(userId, groupId);
-  const pending = pendingJobs(userId).find((job) => job.id === `session:${groupId}`);
-  if (pending?.kind === 'session-clear' || local?.completed) {
-    return { groupTitle: local?.groupTitle ?? '', words: [], session: null, completed: true };
-  }
+  const pending = pendingSessionJob(userId, groupId);
+  const completedLocally = { groupTitle: local?.groupTitle ?? '', words: [], session: null, completed: true };
+  // The local "completed" flag is only authoritative while its completion is still owed to the
+  // server; once that job is gone (synced, dead-lettered or dismissed) the server decides.
+  if (isCompletionJob(pending)) return completedLocally;
   try {
-    if (navigator.onLine === false && local) return local;
+    if (navigator.onLine === false && local) return local.completed ? completedLocally : local;
     const remote = await fetchRemoteLearningGroupSession(userId, groupId);
     if (!remote) return null;
     const latestLocal = readLearningRecovery(userId, groupId);
-    if (latestLocal?.completed) return latestLocal;
+    if (latestLocal?.completed && !local?.completed) return latestLocal;
+    if (remote.completed) {
+      cacheLearningRecovery(userId, groupId, { ...completedLocally, groupTitle: remote.groupTitle });
+      return { ...remote, completed: true };
+    }
     const value =
-      pending && local
+      pending && local && !local.completed
         ? { ...remote, words: local.words, session: pending.payload as PersistedLearningSession }
         : remote;
     cacheLearningRecovery(userId, groupId, value);
     return value;
   } catch (error) {
-    if (local) return local;
+    if (local) return local.completed ? completedLocally : local;
     throw error;
+  }
+}
+
+function markCompletionSynced(userId: string, groupId: string) {
+  const cached = readLearningRecovery(userId, groupId);
+  if (!cached?.completed) return;
+  try {
+    cacheLearningRecovery(userId, groupId, {
+      groupTitle: cached.groupTitle,
+      words: [],
+      session: null,
+      completed: true,
+    });
+  } catch {
+    // Shrinking the cache is best effort.
   }
 }
 
@@ -1188,7 +1220,11 @@ function staleSafeSessionRoundFilter(session: PersistedLearningSession) {
 export async function persistLearningGroupSession(userId: string, session: PersistedLearningSession) {
   if (!session.groupCompleted && readLearningRecovery(userId, session.groupId)?.completed) return;
   cacheLearningProgress(userId, session);
-  enqueueSync(userId, `session:${session.groupId}`, 'learning-session', session);
+  // Never replace a completion that has not reached the server yet; queue the snapshot after it.
+  const jobId = isCompletionJob(pendingSessionJob(userId, session.groupId))
+    ? `session-after-complete:${session.groupId}`
+    : `session:${session.groupId}`;
+  enqueueSync(userId, jobId, 'learning-session', session);
   void flushSyncQueue(userId);
 }
 
@@ -1363,6 +1399,7 @@ registerSyncHandler('group-complete-atomic', async (payload, userId) => {
     localDate: value.localDate,
     completedAt: value.completedAt,
   });
+  markCompletionSynced(userId, value.groupId);
 });
 
 async function executeCompleteLearningGroupAtomic(
@@ -1389,7 +1426,9 @@ async function executeCompleteLearningGroupAtomic(
     }
   }
 
-  // Graceful fallback for unmigrated environments
+  // Graceful fallback for unmigrated environments; mirrors complete_learning_group_atomic.
+  const newlyLearnedCount = await countWordsNotYetLearned(groupId, wordIds);
+
   await clearRemoteLearningGroupSession(userId, groupId, {
     markCompleted: true,
     completedAt: options.completedAt,
@@ -1399,12 +1438,59 @@ async function executeCompleteLearningGroupAtomic(
     await markRemoteLearningGroupWordProgress(groupId, wordIds, 'round3');
   }
 
-  await markRemoteRoutineStepCompleted(userId, {
-    step: 'round3',
-    groupId,
-    timeZone: options.timeZone,
-    localDate: options.localDate,
-  });
+  await incrementLearnedWordCount(userId, options.localDate, newlyLearnedCount);
+
+  for (const step of ['round1', 'round2', 'round3'] as const) {
+    await markRemoteRoutineStepCompleted(userId, {
+      step,
+      groupId,
+      timeZone: options.timeZone,
+      localDate: options.localDate,
+    });
+  }
+}
+
+async function countWordsNotYetLearned(groupId: string, wordIds: string[]) {
+  if (wordIds.length === 0) return 0;
+  const { data, error } = await supabase
+    .from('learning_group_words')
+    .select('vocabulary_item_id, learned_at')
+    .eq('learning_group_id', groupId)
+    .in('vocabulary_item_id', wordIds);
+  if (error) throw new Error(`learning_group_words lookup failed: ${error.message}`);
+  return ((data ?? []) as Array<{ learned_at: string | null }>).filter((row) => !row.learned_at).length;
+}
+
+async function incrementLearnedWordCount(userId: string, dateKey: string, count: number) {
+  if (count <= 0) return;
+  // Words are already stamped learned, so a lost count can't be recomputed on retry: absorb an insert
+  // race (another device created today's row first) by re-reading and updating instead of failing.
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const { data: existing, error: readError } = await supabase
+      .from('daily_user_statistics')
+      .select('learned_word_count')
+      .eq('user_id', userId)
+      .eq('date_key', dateKey)
+      .maybeSingle();
+    if (readError) throw new Error(`daily_user_statistics lookup failed: ${readError.message}`);
+
+    const { error } = existing
+      ? await supabase
+          .from('daily_user_statistics')
+          .update({
+            learned_word_count: ((existing as { learned_word_count?: number }).learned_word_count ?? 0) + count,
+          })
+          .eq('user_id', userId)
+          .eq('date_key', dateKey)
+      : await supabase
+          .from('daily_user_statistics')
+          .insert({ user_id: userId, date_key: dateKey, learned_word_count: count });
+    if (!error) return;
+    if ((error as { code?: string }).code !== '23505') {
+      throw new Error(`daily_user_statistics write failed: ${error.message}`);
+    }
+  }
+  throw new Error('daily_user_statistics write kept conflicting');
 }
 
 function isMissingRpcError(error: { code?: string; message?: string } | null | undefined): boolean {
@@ -1438,6 +1524,7 @@ export async function clearLearningGroupSession(
 registerSyncHandler('session-clear', async (payload, userId) => {
   const value = payload as { groupId: string; options: { markCompleted?: boolean; completedAt: string } };
   await clearRemoteLearningGroupSession(userId, value.groupId, value.options);
+  markCompletionSynced(userId, value.groupId);
 });
 
 async function clearRemoteLearningGroupSession(
@@ -1582,12 +1669,30 @@ export async function trimLearningGroupToWordIds(userId: string, groupId: string
   }
 
   let removedReviewStateCount = 0;
-  if (orphanWordIds.length > 0) {
+  // Only unstarted ("new") words lose their review history; a word the user marked mastered in
+  // Round 1 (or learned elsewhere) keeps its state so it is not served again.
+  const { data: orphanStates, error: orphanStatesError } = orphanWordIds.length
+    ? await supabase
+        .from('review_states')
+        .select('vocabulary_item_id, memory_state')
+        .eq('user_id', userId)
+        .in('vocabulary_item_id', orphanWordIds)
+    : { data: [], error: null };
+  if (orphanStatesError) {
+    throw new Error(`review_states lookup failed: ${orphanStatesError.message}`);
+  }
+  const keptWordIds = new Set(
+    ((orphanStates ?? []) as Array<{ vocabulary_item_id: string; memory_state: string }>)
+      .filter((row) => row.memory_state !== 'new')
+      .map((row) => row.vocabulary_item_id),
+  );
+  const removableWordIds = orphanWordIds.filter((wordId) => !keptWordIds.has(wordId));
+  if (removableWordIds.length > 0) {
     const { error: reviewEventsError } = await supabase
       .from('review_events')
       .delete()
       .eq('user_id', userId)
-      .in('vocabulary_item_id', orphanWordIds);
+      .in('vocabulary_item_id', removableWordIds);
 
     if (reviewEventsError) {
       throw new Error(`review_events delete failed: ${reviewEventsError.message}`);
@@ -1597,7 +1702,7 @@ export async function trimLearningGroupToWordIds(userId: string, groupId: string
       .from('review_states')
       .delete({ count: 'exact' })
       .eq('user_id', userId)
-      .in('vocabulary_item_id', orphanWordIds);
+      .in('vocabulary_item_id', removableWordIds);
 
     if (reviewStatesError) {
       throw new Error(`review_states delete failed: ${reviewStatesError.message}`);

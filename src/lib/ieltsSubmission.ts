@@ -43,7 +43,7 @@ export async function submitDurableIeltsAttempt(userId: string, kind: IeltsKind,
   const state = ieltsSubmissionState(userId, kind, body.testId, body.startedAt);
   if (state.receipt) return state.receipt;
   if (!state.pending) enqueueSync(userId, jobId(kind, body.testId, body.startedAt), 'ielts-attempt', { kind, body });
-  await flushSyncQueue(userId);
+  await flushSyncQueue(userId, { ignoreBackoff: true });
   const receipt = ieltsSubmissionState(userId, kind, body.testId, body.startedAt).receipt;
   if (!receipt) throw new Error('答卷已保存在本机，等待联网后自动提交。请勿卸载应用或清除数据。');
   return receipt;

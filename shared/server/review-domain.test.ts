@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   FAST_RECALL_MS,
   FIRST_MEMORY_STATE,
+  getRoutineDayBounds,
   MAX_DAILY_REVIEW_WORDS,
   planReviewBacklogRedistribution,
   resolveReviewState,
@@ -9,6 +10,7 @@ import {
   sortDueReviewRows,
   toNextReviewAt,
   toReviewDateKey,
+  toRoutineDateKey,
   toResultType,
   type MemoryState,
 } from './review-domain';
@@ -174,4 +176,12 @@ describe('9 AM calendar scheduling', () => {
       '2027-01-02T01:00:00.000Z',
     );
   });
+});
+
+it('uses the same local 05:00 boundary across a 23-hour DST routine day', () => {
+  const zone = 'America/New_York';
+  const bounds = getRoutineDayBounds('2027-03-13', zone);
+  expect(bounds).toEqual({ start: '2027-03-13T10:00:00.000Z', end: '2027-03-14T09:00:00.000Z' });
+  expect(toRoutineDateKey(new Date('2027-03-14T08:59:59Z'), zone)).toBe('2027-03-13');
+  expect(toRoutineDateKey(new Date(bounds.end), zone)).toBe('2027-03-14');
 });

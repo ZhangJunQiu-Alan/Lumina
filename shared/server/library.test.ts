@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { createLearningGroupFromSavedWords, saveWordToLibrary } from './library';
+import { createLearningGroupFromSavedWords, getSavedWords, saveWordToLibrary } from './library';
 import { queueFullEnrichmentForVocabularyItemId } from './vocab';
 
 const database = vi.hoisted(() => ({
@@ -37,23 +37,93 @@ beforeEach(() => {
 });
 
 describe('saved vocabulary learning groups', () => {
-  it('bookmarks a word without inspecting or changing its learning state', async () => {
-    vi.mocked(queueFullEnrichmentForVocabularyItemId).mockResolvedValue({
-      queued: false,
-      reason: 'already_full',
-    } as Awaited<ReturnType<typeof queueFullEnrichmentForVocabularyItemId>>);
+  it.each([null, { memory_state: 'new' }])('bookmarks a new word (%j)', async (reviewState) => {
+    vi.mocked(queueFullEnrichmentForVocabularyItemId).mockResolvedValue({ queued: false, reason: 'already_full' });
     const upsert = vi.fn().mockReturnValue({ select: async () => ({ data: [{ id: 'saved1' }], error: null }) });
     database.from.mockImplementation((table: string) => {
+      if (table === 'review_states') {
+        return {
+          select: vi.fn().mockReturnThis(),
+          eq: vi.fn().mockReturnThis(),
+          maybeSingle: async () => ({ data: reviewState, error: null }),
+        };
+      }
       if (table !== 'user_saved_words') throw new Error(`Unexpected table ${table}`);
       return { upsert };
     });
-    expect(await saveWordToLibrary('user1', 'learned-word')).toMatchObject({ saved: true, inserted: true });
-    expect(database.from).toHaveBeenCalledOnce();
+    expect(await saveWordToLibrary('user1', 'new-word')).toMatchObject({ saved: true, inserted: true });
     expect(upsert).toHaveBeenCalledWith(
-      expect.objectContaining({ vocabulary_item_id: 'learned-word', user_id: 'user1' }),
+      expect.objectContaining({ vocabulary_item_id: 'new-word', user_id: 'user1' }),
       expect.objectContaining({ ignoreDuplicates: true }),
     );
   });
+
+  it.each(['fuzzy', 'slow_recall', 'stable_recall', 'mastered'])('skips a word in %s state', async (memory_state) => {
+    const query = {
+      select: vi.fn().mockReturnThis(),
+      eq: vi.fn().mockReturnThis(),
+      maybeSingle: async () => ({ data: { memory_state }, error: null }),
+    };
+    database.from.mockReturnValue(query);
+    expect(await saveWordToLibrary('user1', 'learned-word')).toMatchObject({
+      saved: false,
+      inserted: false,
+      skippedReason: 'non_new_state',
+    });
+    expect(database.from.mock.calls).toEqual([['review_states']]);
+    expect(query.eq.mock.calls).toEqual([
+      ['user_id', 'user1'],
+      ['vocabulary_item_id', 'learned-word'],
+    ]);
+    expect(queueFullEnrichmentForVocabularyItemId).not.toHaveBeenCalled();
+  });
+
+  it('fetches saved words and active group memberships beyond the first page', async () => {
+    const savedRows = Array.from({ length: 1001 }, (_, index) => ({
+      id: `saved-${index}`,
+      vocabulary_item_id: `word-${index}`,
+      vocabulary_items: { id: `word-${index}`, word: `test word ${index}` },
+    }));
+    const pages = vi.fn();
+    database.from.mockImplementation((table: string) => {
+      const data =
+        table === 'user_saved_words'
+          ? savedRows
+          : table === 'learning_group_words'
+            ? savedRows.map(({ vocabulary_item_id }) => ({ vocabulary_item_id }))
+            : table === 'learning_groups'
+              ? [{ id: 'active-group' }]
+              : [];
+      return {
+        select() {
+          return this;
+        },
+        eq() {
+          return this;
+        },
+        order() {
+          return this;
+        },
+        in() {
+          return this;
+        },
+        async range(from: number, to: number) {
+          pages(table, from, to);
+          return { data: data.slice(from, to + 1), error: null };
+        },
+        then(resolve: (value: unknown) => void) {
+          resolve({ data: data.slice(0, 1000), error: null });
+        },
+      };
+    });
+
+    const words = await getSavedWords('user1');
+    expect(words).toHaveLength(1001);
+    expect(words[1000]).toMatchObject({ vocabularyItemId: 'word-1000', isInActiveLearningGroup: true });
+    expect(pages.mock.calls).toContainEqual(['user_saved_words', 1000, 1999]);
+    expect(pages.mock.calls).toContainEqual(['learning_group_words', 1000, 1999]);
+  });
+
   it.each([1, 7, 30, 45, 1001])('accepts %i selected words and preserves order', async (count) => {
     const ids = Array.from({ length: count }, (_, index) => `word-${index}`);
     await expect(createLearningGroupFromSavedWords('user1', ids)).resolves.toEqual({

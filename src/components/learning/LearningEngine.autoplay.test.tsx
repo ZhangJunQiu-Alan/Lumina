@@ -188,6 +188,16 @@ function typeRound3Word(word: string) {
   fireEvent.change(screen.getByLabelText('拼写输入'), { target: { value: word } });
 }
 
+function installDraftStorage() {
+  const values = new Map<string, string>();
+  vi.stubGlobal('localStorage', {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => values.set(key, value),
+    removeItem: (key: string) => values.delete(key),
+  });
+  return values;
+}
+
 function swipeCardByText(text: string, direction: 'left' | 'right') {
   const target = screen.getAllByText(text)[0];
   const startX = direction === 'left' ? 240 : 80;
@@ -316,6 +326,93 @@ describe('LearningEngine autoplay', () => {
       currentIndex: 2,
       passedQueueIndices: [0, 1],
     });
+  });
+
+  it('advances a restored wrong review answer and replays the immediately requeued word', async () => {
+    vi.useFakeTimers();
+    testState.preferences = { ...testState.preferences, autoPlayEnabled: true };
+    const values = installDraftStorage();
+    const word = makeWord();
+    const onReviewChange = vi.fn();
+    const { AudioMock } = installAudioMock();
+    const props = {
+      userId: 'alice',
+      type: 'review' as const,
+      words: [word],
+      onComplete: vi.fn(),
+      onReviewChange,
+    };
+    const first = render(<LearningEngine {...props} />);
+    const input = screen.getByLabelText('拼写输入');
+    await act(async () => {
+      fireEvent.change(input, { target: { value: 'wrong' } });
+      fireEvent.submit(input.closest('form') as HTMLFormElement);
+    });
+    const recovery = onReviewChange.mock.lastCall?.[0];
+    const draftKey = `lumina.input.v1.alice.${recovery.runId}.review.0.${word.id}`;
+    expect(JSON.parse(values.get(draftKey)!)).toMatchObject({
+      input: '',
+      showAnswer: true,
+      savedAt: expect.any(Number),
+    });
+    expect(recovery.words).toEqual([word, word]);
+    first.unmount();
+
+    await act(async () => {
+      render(<LearningEngine {...props} initialReviewRecovery={recovery} />);
+    });
+    expect(screen.getByLabelText('拼写输入')).toBeDisabled();
+    AudioMock.mockClear();
+
+    await act(async () => {
+      vi.advanceTimersByTime(testState.preferences.wrongAnswerRevealMs);
+    });
+
+    expect(screen.getByLabelText('拼写输入')).toBeEnabled();
+    expect(AudioMock).toHaveBeenCalledExactlyOnceWith(word.audio_uk_url);
+    expect(onReviewChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({ currentIndex: 1, passedQueueIndices: [] }),
+    );
+    expect(attemptBuffer.pushAttempt).toHaveBeenCalledTimes(1);
+    expect(values.has(draftKey)).toBe(false);
+  });
+
+  it('completes a restored correct final dictation answer without recording it again', async () => {
+    vi.useFakeTimers();
+    const values = installDraftStorage();
+    const word = makeWord();
+    const initialSession: PersistedLearningSession = {
+      groupId: 'g1',
+      round: 'round3',
+      currentIndex: 0,
+      queueWordIds: [word.id],
+      passedQueueIndices: [],
+      round1ConfirmedWordIds: [word.id],
+      lastActiveAt: new Date(0).toISOString(),
+      groupCompleted: false,
+      completedAt: null,
+    };
+    const draftKey = `lumina.input.v1.alice.g1.round3.0.${word.id}`;
+    values.set(draftKey, JSON.stringify({ input: word.word, showAnswer: true }));
+    const onComplete = vi.fn();
+
+    render(
+      <LearningEngine
+        userId="alice"
+        type="round3"
+        words={[word]}
+        initialSession={initialSession}
+        onComplete={onComplete}
+      />,
+    );
+    expect(screen.getByLabelText('拼写输入')).toBeDisabled();
+    await act(async () => {
+      vi.advanceTimersByTime(testState.preferences.correctAnswerRevealMs);
+    });
+
+    expect(onComplete).toHaveBeenCalledTimes(1);
+    expect(attemptBuffer.pushAttempt).not.toHaveBeenCalled();
+    expect(values.has(draftKey)).toBe(false);
   });
   beforeEach(() => {
     vi.clearAllMocks();
@@ -759,16 +856,17 @@ describe('LearningEngine autoplay', () => {
     expect(fireEvent.keyDown(unknownButton, { key: 'Enter' })).toBe(true);
     fireEvent.click(unknownButton);
 
-    await waitFor(() => expect(markReviewWordUnknown).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(attemptBuffer.pushAttempt).toHaveBeenCalledWith(
+        expect.objectContaining({ source: 'round2', wasCorrect: false }),
+      ),
+    );
+    expect(markReviewWordUnknown).not.toHaveBeenCalled();
     expect(onSessionChange).not.toHaveBeenCalledWith(expect.objectContaining({ passedQueueIndices: [0] }));
   });
 
   it('restores a revealed round 2 card after remount', () => {
-    const values = new Map<string, string>();
-    vi.stubGlobal('localStorage', {
-      getItem: (key: string) => values.get(key) ?? null,
-      setItem: (key: string, value: string) => values.set(key, value),
-    });
+    installDraftStorage();
     const props = {
       userId: 'alice',
       type: 'round2' as const,
@@ -1001,6 +1099,27 @@ describe('LearningEngine autoplay', () => {
     ).toBe(false);
   }, 10000);
 
+  it.each(['button', 'spelling'])(
+    'retries a round 1 completion failure via %s with the same confirmed words',
+    async (retry) => {
+      const words = [makeWord()];
+      const onComplete = vi.fn().mockRejectedValueOnce(new Error('词库同步失败')).mockResolvedValueOnce(undefined);
+      render(<LearningEngine type="round1" words={words} onComplete={onComplete} />);
+
+      submitRound1Word(words[0].word);
+      expect(await screen.findByRole('alert')).toHaveTextContent('词库同步失败');
+      if (retry === 'spelling') {
+        submitRound1Word(words[0].word);
+      } else {
+        fireEvent.click(screen.getByRole('button', { name: '重试完成第一轮' }));
+      }
+
+      expect(onComplete).toHaveBeenCalledTimes(2);
+      expect(onComplete.mock.calls[1][0]).toEqual(onComplete.mock.calls[0][0]);
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    },
+  );
+
   it('uses the round 1 reinforcement limit as the progress target for long official queues', async () => {
     const words = makeWords(70);
 
@@ -1060,6 +1179,17 @@ describe('LearningEngine autoplay', () => {
 
     masteredRequest.resolve(undefined as MasteredResponse);
     await waitFor(() => expect(screen.getByText('已掌握 word1')).toBeInTheDocument());
+  });
+
+  it.each(['round1', 'review'] as const)('renders an empty %s after mastering its last word', async (type) => {
+    const onComplete = vi.fn();
+    render(<LearningEngine type={type} words={[makeWord()]} onComplete={onComplete} />);
+
+    fireEvent.click(screen.getAllByRole('button', { name: '更多操作' })[0]);
+    fireEvent.click(screen.getAllByRole('button', { name: '标记已掌握' })[0]);
+
+    expect(await screen.findByText('这一轮现在没有可学的词。')).toBeInTheDocument();
+    expect(onComplete).toHaveBeenCalledTimes(1);
   });
 
   it.each(['round2', 'round3'] as const)('supports touch navigation in %s using the existing card history', (type) => {

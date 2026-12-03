@@ -114,6 +114,7 @@ export function OfficialLibraryPanel({
       setStage('resuming');
       try {
         await onStartLearning(summary.activeResumeCandidate.groupId);
+        setStage('idle');
       } catch (error) {
         setErrorMsg(error instanceof Error ? error.message : String(error));
         setStage('error');

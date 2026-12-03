@@ -12,6 +12,8 @@ type AuthListener = (event: AuthEvent, session: Session | null) => void;
 type RealtimeCallback = (payload: { new?: Record<string, unknown>; old?: Record<string, unknown> }) => void;
 
 const SESSION_STORAGE_KEY = 'lumina.localAuth.session';
+const RECOVERY_VERIFIER_KEY = 'lumina.localAuth.recoveryVerifier';
+const RECOVERY_SESSION_KEY = 'lumina.localAuth.recoveryUser';
 const configuredApiBaseUrl = import.meta.env.VITE_API_BASE_URL?.trim() ?? '';
 const configuredSupabaseUrl = import.meta.env.VITE_SUPABASE_URL?.trim().replace(/\/+$/, '') ?? '';
 const configuredSupabasePublishableKey = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY?.trim() ?? '';
@@ -72,6 +74,11 @@ function setSession(session: Session | null, event: AuthEvent) {
   currentSession = session;
   checkedAt = Date.now();
   writeStoredSession(session);
+  if (typeof window !== 'undefined' && event === 'PASSWORD_RECOVERY' && session) {
+    window.sessionStorage.setItem(RECOVERY_SESSION_KEY, session.user.id);
+  } else if (typeof window !== 'undefined' && (event === 'SIGNED_IN' || event === 'SIGNED_OUT')) {
+    window.sessionStorage.removeItem(RECOVERY_SESSION_KEY);
+  }
   notify(event, session);
 }
 
@@ -95,11 +102,88 @@ async function authFetch(path: string, init: RequestInit = {}) {
     },
   });
 
-  const payload = (await response.json().catch(() => ({}))) as { error?: string; session?: Session };
+  const payload = (await response.json().catch(() => ({}))) as {
+    error?: string;
+    code?: string;
+    session?: Session;
+  };
   if (!response.ok) {
-    throw Object.assign(new Error(payload.error || 'Authentication failed.'), { status: response.status });
+    throw Object.assign(new Error(payload.error || 'Authentication failed.'), {
+      status: response.status,
+      code: payload.code,
+    });
   }
   return payload;
+}
+
+let recoveryCheck: Promise<{ data: { session: Session | null }; error: Error | null }> | null = null;
+
+function checkPasswordRecovery() {
+  if (recoveryCheck) return recoveryCheck;
+  if (typeof window === 'undefined' || window.location.pathname !== '/auth') return null;
+
+  const url = new URL(window.location.href);
+  const hash = new URLSearchParams(url.hash.slice(1));
+  const code = url.searchParams.get('code');
+  const isRecovery = hash.get('type') === 'recovery' || url.searchParams.get('type') === 'recovery';
+  // Links sent before the redirect carried type=recovery only count when this browser asked for one.
+  if (!isRecovery && !(code && window.localStorage.getItem(RECOVERY_VERIFIER_KEY))) return null;
+
+  const accessToken = isRecovery ? hash.get('access_token') : null;
+  const refreshToken = isRecovery ? hash.get('refresh_token') : null;
+  const codeVerifier = code ? window.localStorage.getItem(RECOVERY_VERIFIER_KEY) : null;
+  url.hash = '';
+  url.searchParams.delete('code');
+  url.searchParams.delete('type');
+  window.history.replaceState(window.history.state, '', url);
+
+  recoveryCheck = (async () => {
+    try {
+      let recoverySession: Session | undefined;
+      if (accessToken && refreshToken) {
+        const { session } = await authFetch('/api/auth/session', {
+          headers: { Authorization: `Bearer ${accessToken}` },
+        });
+        if (session) recoverySession = { ...session, refresh_token: refreshToken };
+      } else if (code && codeVerifier) {
+        const { session } = await authFetch('/api/auth/recovery-exchange', {
+          method: 'POST',
+          body: JSON.stringify({ code, codeVerifier }),
+        });
+        recoverySession = session;
+      }
+      if (!recoverySession?.user?.id || !recoverySession.access_token) {
+        throw new Error('Invalid or expired recovery link.');
+      }
+      const session = normalizeSession(recoverySession);
+      if (!accessToken && codeVerifier && window.localStorage.getItem(RECOVERY_VERIFIER_KEY) === codeVerifier) {
+        window.localStorage.removeItem(RECOVERY_VERIFIER_KEY);
+      }
+      setSession(session, 'PASSWORD_RECOVERY');
+      return { data: { session }, error: null };
+    } catch {
+      return {
+        data: { session: currentSession },
+        error: Object.assign(new Error('Invalid or expired recovery link.'), { code: 'invalid_recovery_link' }),
+      };
+    }
+  })().finally(() => {
+    recoveryCheck = null;
+  });
+  return recoveryCheck;
+}
+
+async function createRecoveryChallenge() {
+  if (typeof window === 'undefined' || !globalThis.crypto?.subtle) return undefined;
+  const verifier = Array.from(crypto.getRandomValues(new Uint8Array(32)), (byte) =>
+    byte.toString(16).padStart(2, '0'),
+  ).join('');
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier));
+  window.localStorage.setItem(RECOVERY_VERIFIER_KEY, verifier);
+  return btoa(String.fromCharCode(...new Uint8Array(digest)))
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '');
 }
 
 function isSessionExpiring(session: Session | null) {
@@ -162,7 +246,22 @@ export const supabase = {
   auth: {
     onAuthStateChange(listener: AuthListener) {
       listeners.add(listener);
-      queueMicrotask(() => listener('INITIAL_SESSION', currentSession));
+      queueMicrotask(() => {
+        if (!listeners.has(listener)) return;
+        const recovery = checkPasswordRecovery();
+        if (recovery) {
+          void recovery.then(({ error }) => {
+            if (error && listeners.has(listener)) listener('INITIAL_SESSION', currentSession);
+          });
+          return;
+        }
+        const recovering =
+          currentSession &&
+          typeof window !== 'undefined' &&
+          window.location.pathname === '/auth' &&
+          window.sessionStorage.getItem(RECOVERY_SESSION_KEY) === currentSession.user.id;
+        listener(recovering ? 'PASSWORD_RECOVERY' : 'INITIAL_SESSION', currentSession);
+      });
       return {
         data: {
           subscription: {
@@ -174,6 +273,9 @@ export const supabase = {
       };
     },
     async getSession() {
+      const recovery = checkPasswordRecovery();
+      if (recovery) return recovery;
+
       const stored = readStoredSession();
       if (!stored) {
         currentSession = null;
@@ -275,11 +377,12 @@ export const supabase = {
         return { data: { session: null, user: null }, error };
       }
     },
-    async resetPasswordForEmail(email: string, _options?: { redirectTo?: string }) {
+    async resetPasswordForEmail(email: string, options?: { redirectTo?: string }) {
       try {
+        const codeChallenge = await createRecoveryChallenge();
         await authFetch('/api/auth/reset-password', {
           method: 'POST',
-          body: JSON.stringify({ email }),
+          body: JSON.stringify({ email, redirectTo: options?.redirectTo, codeChallenge }),
         });
         return { data: {}, error: null };
       } catch (error) {
@@ -299,6 +402,7 @@ export const supabase = {
           },
           body: JSON.stringify({ password }),
         });
+        if (typeof window !== 'undefined') window.sessionStorage.removeItem(RECOVERY_SESSION_KEY);
         notify('USER_UPDATED', currentSession);
         return { data: { user: currentSession.user as User }, error: null };
       } catch (error) {

@@ -7,10 +7,15 @@ import type { PlaybackTarget } from '../learningEngineUtils';
 
 export interface UseLearningAudioOptions {
   currentWord?: Word | null;
+  currentIndex?: number;
   canPlayExampleAudio?: boolean;
 }
 
-export function useLearningAudio({ currentWord, canPlayExampleAudio = true }: UseLearningAudioOptions = {}) {
+export function useLearningAudio({
+  currentWord,
+  currentIndex,
+  canPlayExampleAudio = true,
+}: UseLearningAudioOptions = {}) {
   const { preferences } = useLearningPreferences();
   const preferencesRef = useRef(preferences);
   preferencesRef.current = preferences;
@@ -259,6 +264,7 @@ export function useLearningAudio({ currentWord, canPlayExampleAudio = true }: Us
     void playAudioSequence(currentWord, audioLocale, preferences.autoPlayRepeatCount, preferences.autoPlayRepeatGapMs);
   }, [
     audioLocale,
+    currentIndex,
     currentWord,
     playAudioSequence,
     preferences.autoPlayEnabled,

@@ -29,7 +29,8 @@ interface MarkReviewWordMasteredInput {
 async function parseResponse<T>(response: Response): Promise<T> {
   const payload = await response.json().catch(() => ({ error: `HTTP ${response.status}` }));
   if (!response.ok) {
-    throw new Error((payload as { error?: string }).error ?? `HTTP ${response.status}`);
+    const error = new Error((payload as { error?: string }).error ?? `HTTP ${response.status}`);
+    throw Object.assign(error, { status: response.status });
   }
 
   return (payload as ReviewApiEnvelope<T>).data;

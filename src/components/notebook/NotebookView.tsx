@@ -125,6 +125,7 @@ export function NotebookView() {
 
   const loadData = useCallback(async () => {
     if (!userId) return;
+    setErrorMsg('');
     try {
       setIsLoading(true);
       const data = await fetchDifficultWords(userId);

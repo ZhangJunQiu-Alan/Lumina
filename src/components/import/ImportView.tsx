@@ -77,20 +77,26 @@ async function lemmatizeImportWords(words: string[], signal: AbortSignal): Promi
   return collapseCanonicalWordBatch(entries).words;
 }
 
-function readManualDraft() {
-  if (typeof window === 'undefined') return '';
-  return window.localStorage.getItem(MANUAL_DRAFT_KEY) ?? '';
+function readManualDraft(draftKey: string | null) {
+  if (!draftKey || typeof window === 'undefined') return '';
+  try {
+    return window.localStorage.getItem(draftKey) ?? '';
+  } catch {
+    return '';
+  }
 }
 
-function writeManualDraft(value: string) {
-  if (typeof window === 'undefined') return;
-
-  if (value.trim()) {
-    window.localStorage.setItem(MANUAL_DRAFT_KEY, value);
-    return;
+function writeManualDraft(draftKey: string | null, value: string) {
+  if (!draftKey || typeof window === 'undefined') return;
+  try {
+    if (value.trim()) {
+      window.localStorage.setItem(draftKey, value);
+    } else {
+      window.localStorage.removeItem(draftKey);
+    }
+  } catch {
+    window.dispatchEvent(new Event('lumina:storage-error'));
   }
-
-  window.localStorage.removeItem(MANUAL_DRAFT_KEY);
 }
 
 function formatRelationPreview(items: EnrichedWord['derived_words']) {
@@ -121,9 +127,14 @@ function formatConfusionPreview(entry: EnrichedWord) {
 }
 
 export const ImportView = () => {
-  const navigate = useNavigate();
   const { user } = useAuth();
-  const [raw, setRaw] = useState(readManualDraft);
+  return <ManualImportForm key={user?.id} userId={user?.id} />;
+};
+
+function ManualImportForm({ userId }: { userId?: string }) {
+  const navigate = useNavigate();
+  const draftKey = userId ? `${MANUAL_DRAFT_KEY}.${userId}` : null;
+  const [raw, setRaw] = useState(() => readManualDraft(draftKey));
   const [stage, setStage] = useState<Stage>('input');
   const [enriched, setEnriched] = useState<EnrichedWord[]>([]);
   const [errorMsg, setErrorMsg] = useState('');
@@ -133,8 +144,8 @@ export const ImportView = () => {
   const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
-    writeManualDraft(raw);
-  }, [raw]);
+    writeManualDraft(draftKey, raw);
+  }, [draftKey, raw]);
 
   useEffect(() => {
     if (stage !== 'loading') return;
@@ -268,7 +279,7 @@ export const ImportView = () => {
   };
 
   const handleSaveToLibrary = async () => {
-    if (!user) {
+    if (!userId) {
       setErrorMsg('请登录后保存单词。');
       setStage('error');
       return;
@@ -279,9 +290,9 @@ export const ImportView = () => {
       const persistedEntries = await persistEnrichedVocabularyEntries(enriched, {
         sourceType: 'custom',
       });
-      await saveToUserSavedWords(persistedEntries, user.id, 'import');
-      invalidateLibraryCache(user.id);
-      writeManualDraft('');
+      await saveToUserSavedWords(persistedEntries, userId, 'import');
+      invalidateLibraryCache(userId);
+      writeManualDraft(draftKey, '');
       setRaw('');
       navigate('/app/library');
     } catch (error) {
@@ -519,4 +530,4 @@ export const ImportView = () => {
       </AnimatePresence>
     </motion.div>
   );
-};
+}

@@ -4,6 +4,7 @@ import {
   pendingJobs as internalPendingJobs,
   registerSyncHandler as internalRegisterSyncHandler,
 } from './sync/OfflineSyncManager';
+import type { FlushOptions } from './sync/OfflineSyncManager';
 import type { UnifiedSyncJob } from './sync/types';
 
 export type SyncJob = UnifiedSyncJob;
@@ -20,6 +21,6 @@ export function enqueueSync(userId: string, id: string, kind: string, payload: u
   return internalEnqueueSync(userId, id, kind, payload);
 }
 
-export function flushSyncQueue(userId: string): Promise<void> {
-  return internalFlushSyncQueue(userId);
+export function flushSyncQueue(userId: string, options?: FlushOptions): Promise<void> {
+  return internalFlushSyncQueue(userId, options);
 }
